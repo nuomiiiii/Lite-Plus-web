@@ -19,78 +19,78 @@ export function isNegativeByteInput(value: string): boolean {
   return stringToBytes(value) < 0;
 }
 
-export function stringToBytes(str: string): number {
-  if (typeof str !== "string" || str.length === 0) {
+const BYTE_UNITS: { [key: string]: number } = {
+  b: 1,
+  byte: 1,
+  bytes: 1,
+  k: 1024,
+  kb: 1024,
+  kib: 1024,
+  kilobyte: 1024,
+  m: 1024 ** 2,
+  mb: 1024 ** 2,
+  mib: 1024 ** 2,
+  megabyte: 1024 ** 2,
+  g: 1024 ** 3,
+  gb: 1024 ** 3,
+  gib: 1024 ** 3,
+  gigabyte: 1024 ** 3,
+  t: 1024 ** 4,
+  tb: 1024 ** 4,
+  tib: 1024 ** 4,
+  terabyte: 1024 ** 4,
+  p: 1024 ** 5,
+  pb: 1024 ** 5,
+  pib: 1024 ** 5,
+  petabyte: 1024 ** 5,
+};
+
+const BYTE_UNIT_REGEX = new RegExp(
+  `(${Object.keys(BYTE_UNITS).sort((a, b) => b.length - a.length).join("|")})$`,
+);
+
+/**
+ * 严格解析字节大小字符串：空字符串返回 0，合法表达式返回字节数，无法解析时返回 null（不会静默变 0）。
+ */
+export function parseBytesStrict(str: string): number | null {
+  if (typeof str !== "string") {
+    return null;
+  }
+  const cleanStr = str.toLowerCase().replace(/,/g, "").replace(/\s/g, "");
+  if (cleanStr.length === 0) {
     return 0;
   }
-  // 定义单位和它们的字节倍数 (使用 1024 为基数)
-  const units: { [key: string]: number } = {
-    b: 1,
-    byte: 1,
-    bytes: 1,
-    k: 1024,
-    kb: 1024,
-    kib: 1024,
-    kilobyte: 1024,
-    m: 1024 ** 2,
-    mb: 1024 ** 2,
-    mib: 1024 ** 2,
-    megabyte: 1024 ** 2,
-    g: 1024 ** 3,
-    gb: 1024 ** 3,
-    gib: 1024 ** 3,
-    gigabyte: 1024 ** 3,
-    t: 1024 ** 4,
-    tb: 1024 ** 4,
-    tib: 1024 ** 4,
-    terabyte: 1024 ** 4,
-    p: 1024 ** 5,
-    pb: 1024 ** 5,
-    pib: 1024 ** 5,
-    petabyte: 1024 ** 5,
-  };
 
-  // 1. 预处理字符串：转小写，移除逗号和空格
-  const cleanStr = str.toLowerCase().replace(/,/g, "").replace(/\s/g, "");
-
-  // 2. 分离单位和数值
-  // 按长度降序排序单位，以优先匹配长单位（如 'kb' 而不是 'b'）
-  const unitKeys = Object.keys(units).sort((a, b) => b.length - a.length);
-  const unitRegex = new RegExp(`(${unitKeys.join("|")})$`);
-
-  let unit = "b"; // 默认为 byte
+  let unit = "b";
   let numericPart = cleanStr;
-
-  const match = cleanStr.match(unitRegex);
+  const match = cleanStr.match(BYTE_UNIT_REGEX);
   if (match) {
     unit = match[1];
-    // 从字符串中移除单位，得到纯数值部分
     numericPart = cleanStr.substring(0, cleanStr.length - unit.length);
   }
-
-  // 如果数值部分为空（例如输入 "kb"），则认为数值是 1
   if (numericPart === "") {
     numericPart = "1";
   }
+  if (!/^[0-9.+*/e-]+$/i.test(numericPart)) {
+    return null;
+  }
 
   try {
-    // 3. 计算数值部分
-    // 使用 Function 构造函数来安全地评估可能包含乘法或科学记数法的表达式
-    // 注意：这仍然假设输入源是可信的，因为它能执行简单的数学运算
-    const value = new Function(`return ${numericPart}`)();
-
-    if (isNaN(value)) {
-      return 0;
+    const value = new Function(`return (${numericPart})`)();
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      return null;
     }
-
-    // 4. 乘以单位对应的倍数
-    const multiplier = units[unit];
-    return Math.round(value * multiplier);
-  } catch (error) {
-    // 如果表达式无效（例如 "abc-gb"），则捕获错误并返回 0
-    console.error(`Error parsing string "${str}":`, error);
-    return 0;
+    const multiplier = BYTE_UNITS[unit];
+    const result = Math.round(value * multiplier);
+    return Number.isFinite(result) ? result : null;
+  } catch {
+    return null;
   }
+}
+
+export function stringToBytes(str: string): number {
+  const parsed = parseBytesStrict(str);
+  return parsed === null ? 0 : parsed;
 }
 
 export function formatBytes(bytes: number): string {

@@ -85,8 +85,9 @@ test("editing an expired user does not reactivate them", () => {
   );
 });
 
-test("new user save uses upsert secret instead of a second credential issue", () => {
-  assert.match(source, /const secret = str\(saved\?\.secret\)/);
+test("new user save does not pop a one-shot credential dialog", () => {
+  assert.doesNotMatch(source, /saved\?\.secret/);
+  assert.doesNotMatch(source, /nodemgt\.issue_cred/);
   assert.doesNotMatch(source, /admin:nodemgt\.credential\.issue/);
 });
 
@@ -182,4 +183,27 @@ test("forwarding chains use a nodemgt table and optional primary/backup form", (
   assert.match(source, /function chainSourceInboundIDs/);
   assert.match(source, /sourceIDs\.some\(\(id\) => busy\.routeIDs\.has\(id\)\)/);
   assert.doesNotMatch(source, /\[\.\.\.sourceIDs, \.\.\.landingIDs\]\.some\(\(id\) => busy\.routeIDs\.has\(id\)\)/);
+  assert.match(source, /function routeUserIDsOf/);
+  assert.match(source, /user_ids: csvIDs\(form\.user_ids\)/);
+  assert.match(source, /user_ids: routeUserIDsOf\(row\)\.join\(","\)/);
+  assert.match(source, /nodemgt\.route_match_users/);
+  assert.match(source, /nodemgt\.route_all_users/);
+  assert.match(source, /if \(routeUserIDsOf\(row\)\.length\) continue;/);
+  assert.match(source, /forwardingSourceInboundIDs\.has\(form\.inbound_id\) && !csvIDs\(form\.user_ids\)\.length/);
+});
+
+test("route save toasts this operation not the latest node delivery", () => {
+  const toastSource = readFileSync(new URL("../src/pages/admin/nodemgt/routeDeliveryToast.ts", import.meta.url), "utf8");
+  assert.match(source, /toastRouteAfterSync\(\{/);
+  assert.match(source, /toastAfterSync\(nodeUUID, rows, str\(saved\?\.operation_id\), str\(saved\?\.delivery_status\), str\(saved\?\.last_error\)\)/);
+  assert.match(toastSource, /"admin:nodemgt.control.status", \{ operation_id: operationId \}/);
+  assert.match(toastSource, /item\.operation_id === operationId/);
+  assert.match(toastSource, /deliveryStatus === "enqueue_failed"/);
+  assert.match(toastSource, /status === "superseded"/);
+  assert.match(toastSource, /nodemgt\.delivery_superseded/);
+  assert.match(toastSource, /nodemgt\.delivery_enqueue_failed/);
+  assert.doesNotMatch(
+    toastSource,
+    /rows\.find\(\(item\) => item\.operation_id === operationId\) \|\| rows\.find\(\(item\) => item\.node_uuid === nodeUUID\)/,
+  );
 });

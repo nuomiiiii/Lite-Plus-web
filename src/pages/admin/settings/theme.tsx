@@ -15,7 +15,7 @@ import {
   Separator,
   Switch,
 } from "@/components/admin/ui";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import {
   Upload,
   Settings,
@@ -223,6 +223,23 @@ const ThemePage = () => {
   }, [currentTheme, publicInfo?.theme]);
 
   const loading = themesLoading || settingsLoading || !currentTheme;
+  const resolvedThemes = useMemo(
+    () =>
+      themes.map((theme) => ({
+        ...theme,
+        active: Boolean(currentTheme && theme.short === currentTheme),
+      })),
+    [themes, currentTheme],
+  );
+  const resolvedSelectedTheme = useMemo(() => {
+    if (!selectedTheme) return null;
+    return (
+      resolvedThemes.find((theme) => theme.short === selectedTheme.short) ?? {
+        ...selectedTheme,
+        active: Boolean(currentTheme && selectedTheme.short === currentTheme),
+      }
+    );
+  }, [resolvedThemes, selectedTheme, currentTheme]);
   const fetchThemes = async () => {
     try {
       const updatedThemes = (await refreshInstalledThemes(currentTheme)) as Theme[];
@@ -598,7 +615,6 @@ const ThemePage = () => {
     );
   };
 
-  // 同步活跃状态
   useEffect(() => {
     refreshInstalledThemes()
       .then((list) => setThemes(list as Theme[]))
@@ -624,17 +640,6 @@ const ThemePage = () => {
       cancelled = true;
     };
   }, []);
-
-  useEffect(() => {
-    if (!settingsLoading && themes.length > 0) {
-      setThemes((prevThemes) =>
-        prevThemes.map((theme) => ({
-          ...theme,
-          active: theme.short === currentTheme,
-        })),
-      );
-    }
-  }, [currentTheme, settingsLoading, themes.length]);
 
   if (loading) {
     return <div data-admin-route-pending="true" />;
@@ -736,7 +741,7 @@ const ThemePage = () => {
         </Box>
       ) : (
         <Grid columns={{ initial: "1", sm: "2", md: "3", lg: "4" }} gap="4">
-          {themes.map((theme, index) => (
+          {resolvedThemes.map((theme, index) => (
             <Card
               key={theme.short}
               className="relative group hover:shadow-lg transition-all duration-200"
@@ -910,10 +915,10 @@ const ThemePage = () => {
                 {t("common.close")}
               </Button>
             </Dialog.Close>
-            {selectedTheme && !selectedTheme.active && (
+            {resolvedSelectedTheme && !resolvedSelectedTheme.active && (
               <Button
                 onClick={() => {
-                  setActiveTheme(selectedTheme.short);
+                  setActiveTheme(resolvedSelectedTheme.short);
                   setPreviewDialogOpen(false);
                 }}
               >

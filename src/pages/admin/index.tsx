@@ -118,7 +118,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { formatBytes, isNegativeByteInput, stringToBytes } from "@/utils/unitHelper";
+import { formatBytes, isNegativeByteInput, parseBytesStrict, stringToBytes } from "@/utils/unitHelper";
 import { normalizeBandwidth } from "@/utils/bandwidth";
 import { formatTrafficCalibrationCycleRange } from "@/utils/trafficCycle";
 import {
@@ -170,7 +170,7 @@ import { startVisibleInterval, useVisibleInterval } from "@/hooks/useVisibleInte
 import {
   AdminNodeLiveDataProvider,
   nodeOnlineState,
-  useAdminNodeLiveData,
+  useAdminNodeOnlineStatus,
 } from "@/hooks/use-admin-node-live-data";
 import {
   getRegionCode,
@@ -290,9 +290,9 @@ function nodeSearchHaystack(node: NodeDetail) {
 
 const Layout = () => {
   const { t } = useTranslation();
-  const { nodeDetail, isLoading, error, refresh } = useNodeDetails();
+  const { nodeDetail, isLoading, error, refresh, refreshIfIdle } = useNodeDetails();
   const { settings } = useSettings();
-  const { liveData, available } = useAdminNodeLiveData();
+  const { onlineSet, available } = useAdminNodeOnlineStatus();
   const [searchParams, setSearchParams] = useSearchParams();
   const [searchTerm, setSearchTerm] = useState("");
   const routeStatus = searchParams.get("status")?.trim();
@@ -308,10 +308,6 @@ const Layout = () => {
     const snapshot = getDashboardAlertItemsSnapshot(listAlertKind);
     return snapshot ? dashboardAlertNodeUuidSet(snapshot.items) : null;
   });
-  const onlineSet = React.useMemo(
-    () => new Set(liveData?.data.online ?? []),
-    [liveData?.data.online],
-  );
   const alertFilterPending = Boolean(listAlertKind) && alertNodeUuids === null;
 
   const clearListAlert = React.useCallback(() => {
@@ -386,7 +382,7 @@ const Layout = () => {
   );
 
   useVisibleInterval(() => {
-    refresh();
+    (refreshIfIdle ?? refresh)();
   }, 15000);
 
   if (isLoading) return <Loading text="" />;
@@ -590,26 +586,30 @@ function nodeNetworkAddresses(node: NodeDetail) {
 
 function nodeBillingTagsNeedStack(root: HTMLElement) {
   const groups = root.querySelectorAll<HTMLElement>(".admin-node-billing-tags");
+  let cachedAvailable: number | null = null;
+  let cachedGap: number | null = null;
   for (const group of groups) {
     const badges = Array.from(group.children) as HTMLElement[];
     if (badges.length < 2) continue;
-    const cell = group.closest("td");
-    const box = cell ?? group;
-    if (box.clientWidth <= 0) continue;
-    const cellStyle = getComputedStyle(box);
-    const available =
-      box.clientWidth -
-      (Number.parseFloat(cellStyle.paddingLeft) || 0) -
-      (Number.parseFloat(cellStyle.paddingRight) || 0);
-    const gap =
-      Number.parseFloat(getComputedStyle(group).columnGap || getComputedStyle(group).gap) ||
-      0;
+    if (cachedAvailable === null || cachedGap === null) {
+      const cell = group.closest("td");
+      const box = cell ?? group;
+      if (box.clientWidth <= 0) continue;
+      const cellStyle = getComputedStyle(box);
+      cachedAvailable =
+        box.clientWidth -
+        (Number.parseFloat(cellStyle.paddingLeft) || 0) -
+        (Number.parseFloat(cellStyle.paddingRight) || 0);
+      const groupStyle = getComputedStyle(group);
+      cachedGap =
+        Number.parseFloat(groupStyle.columnGap || groupStyle.gap) || 0;
+    }
     let needed = 0;
     for (let i = 0; i < badges.length; i += 1) {
       needed += Math.max(badges[i].scrollWidth, badges[i].offsetWidth);
-      if (i > 0) needed += gap;
+      if (i > 0) needed += cachedGap;
     }
-    if (needed > available + 0.5) return true;
+    if (needed > cachedAvailable + 0.5) return true;
   }
   return false;
 }
@@ -3562,6 +3562,9 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
   const [hidden, setHidden] = useState(node.hidden);
   const [saving, setSaving] = useState(false);
   const [traffic_limit, setTrafficLimit] = useState(node.traffic_limit || 0);
+  const [trafficLimitInput, setTrafficLimitInput] = useState(() =>
+    formatBytes(Math.max(0, node.traffic_limit || 0)),
+  );
   const [traffic_limit_type, setTrafficLimitType] = useState(node.traffic_limit_type || "sum");
   const [trafficResetDay, setTrafficResetDay] = useState(node.traffic_reset_day ?? 0);
   const [trafficResetTime, setTrafficResetTime] = useState(() =>
@@ -3622,7 +3625,9 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
 
   const applyEditForm = (form: ReturnType<typeof editFormFromNode>) => {
     setHidden(form.hidden);
-    setTrafficLimit(form.traffic_limit);
+    const limit = Math.max(0, form.traffic_limit || 0);
+    setTrafficLimit(limit);
+    setTrafficLimitInput(formatBytes(limit));
     setTrafficLimitType(form.traffic_limit_type);
     setTrafficResetDay(form.trafficResetDay);
     setTrafficResetTime(form.trafficResetTime);
@@ -3959,13 +3964,25 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
               bordless
               title={t("admin.nodeEdit.trafficLimit")}
               description={t("admin.nodeEdit.trafficLimit_description")}
-              defaultValue={formatBytes(traffic_limit || 0)}
+              value={trafficLimitInput}
               showSaveButton={false}
               onChange={(e) => {
-                setTrafficLimit(stringToBytes(e.currentTarget.value));
+                const raw = e.currentTarget.value;
+                if (isNegativeByteInput(raw)) return;
+                setTrafficLimitInput(raw);
+                const parsed = parseBytesStrict(raw);
+                if (parsed !== null && parsed >= 0) {
+                  setTrafficLimit(parsed);
+                }
               }}
-              onBlur={(e) => {
-                e.currentTarget.value = formatBytes(traffic_limit);
+              onBlur={() => {
+                const parsed = parseBytesStrict(trafficLimitInput);
+                if (parsed === null || parsed < 0) {
+                  setTrafficLimitInput(formatBytes(Math.max(0, traffic_limit)));
+                  return;
+                }
+                setTrafficLimit(parsed);
+                setTrafficLimitInput(formatBytes(parsed));
               }}
             ></SettingCardShortTextInput>
             <div className="mt-5 border-t border-gray-200 pt-4 dark:border-gray-700">
@@ -3983,8 +4000,8 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
                   const raw = event.currentTarget.value;
                   if (isNegativeByteInput(raw)) return;
                   setTrafficResetAllowanceInput(raw);
-                  const bytes = stringToBytes(raw);
-                  if (bytes >= 0) setTrafficResetAllowance(bytes);
+                  const bytes = parseBytesStrict(raw);
+                  if (bytes !== null && bytes >= 0) setTrafficResetAllowance(bytes);
                 }}
                 onBlur={() => {
                   if (isNegativeByteInput(trafficResetAllowanceInput)) {
@@ -3993,8 +4010,8 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
                     setTrafficResetAllowanceInput(formatBytes(restored));
                     return;
                   }
-                  const bytes = stringToBytes(trafficResetAllowanceInput);
-                  const next = bytes < 0 ? Math.max(0, trafficResetAllowance) : bytes;
+                  const bytes = parseBytesStrict(trafficResetAllowanceInput);
+                  const next = bytes === null || bytes < 0 ? Math.max(0, trafficResetAllowance) : bytes;
                   setTrafficResetAllowance(next);
                   setTrafficResetAllowanceInput(formatBytes(next));
                 }}

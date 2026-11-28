@@ -147,8 +147,13 @@ const ExecContent = () => {
     } = useAdminPagination(results);
 
     // 使用 useRef 来保存轮询相关的引用
-    const pollingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-    const pollingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const pollingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const pollSessionRef = useRef(0);
+    const pollStartedAtRef = useRef(0);
+    const pollConsecutiveErrorsRef = useRef(0);
+    const polledTaskIdRef = useRef<string | null>(null);
+    const resultsByClientRef = useRef<Map<string, TaskResult>>(new Map());
+    const orderedClientsRef = useRef<string[]>([]);
     const commandTextareaRef = useRef<HTMLTextAreaElement | null>(null);
     const commandEditorRef = useRef<HTMLDivElement | null>(null);
     const commandLineGutterRef = useRef<HTMLDivElement | null>(null);
@@ -226,13 +231,10 @@ const ExecContent = () => {
 
     // 清理轮询的函数
     const clearPolling = () => {
-        if (pollingIntervalRef.current) {
-            clearInterval(pollingIntervalRef.current);
-            pollingIntervalRef.current = null;
-        }
-        if (pollingTimeoutRef.current) {
-            clearTimeout(pollingTimeoutRef.current);
-            pollingTimeoutRef.current = null;
+        pollSessionRef.current += 1;
+        if (pollingTimerRef.current) {
+            clearTimeout(pollingTimerRef.current);
+            pollingTimerRef.current = null;
         }
         setPolling(false);
     };
@@ -276,15 +278,34 @@ const ExecContent = () => {
         return <div className="text-red-500">{error}</div>;
     }
 
-    // 轮询任务结果
-    const pollTaskResult = async (taskId: string) => {
+    const MAX_AUTO_POLL_MS = 30 * 60 * 1000;
+    const MAX_CONSECUTIVE_POLL_ERRORS = 5;
+
+    // 轮询任务结果（增量拉取未完成节点，避免多机大日志重复全量传输）
+    const pollTaskResult = async (currentTaskId: string, sessionId: number) => {
         try {
-            const response = await fetch(`/api/admin/task/${taskId}/result`);
+            const ordered = orderedClientsRef.current;
+            const pendingClients = ordered.filter((clientId) => {
+                const existing = resultsByClientRef.current.get(clientId);
+                return !existing || existing.finished_at === null;
+            });
+            const useIncremental =
+                ordered.length > 0 &&
+                pendingClients.length > 0 &&
+                pendingClients.length < ordered.length &&
+                pendingClients.length <= 100;
+            const query = useIncremental ? `?clients=${encodeURIComponent(pendingClients.join(","))}` : "";
+            const response = await fetch(`/api/admin/task/${currentTaskId}/result${query}`, {
+                cache: "no-store",
+            });
             if (!response.ok) {
                 throw new Error(`HTTP error! status: ${response.status}`);
             }
 
             const data: TaskResultResponse = await response.json();
+            if (pollSessionRef.current !== sessionId) {
+                return;
+            }
             let taskResults: TaskResult[] | undefined;
 
             // 支持旧格式和新格式
@@ -294,50 +315,81 @@ const ExecContent = () => {
                 taskResults = data.data;
             }
 
+            pollConsecutiveErrorsRef.current = 0;
+
             if (taskResults) {
-                setResults(taskResults);
+                if (!useIncremental) {
+                    orderedClientsRef.current = taskResults.map((item) => item.client);
+                    resultsByClientRef.current = new Map(taskResults.map((item) => [item.client, item]));
+                } else {
+                    for (const item of taskResults) {
+                        if (!resultsByClientRef.current.has(item.client)) {
+                            orderedClientsRef.current.push(item.client);
+                        }
+                        resultsByClientRef.current.set(item.client, item);
+                    }
+                }
+                const merged = orderedClientsRef.current
+                    .map((clientId) => resultsByClientRef.current.get(clientId))
+                    .filter((item): item is TaskResult => Boolean(item));
+                setResults(merged);
 
                 // 检查是否所有任务都已完成
-                const allCompleted = taskResults.every(result => result.finished_at !== null);
+                const allCompleted = merged.length > 0 && merged.every(result => result.finished_at !== null);
                 if (allCompleted) {
                     clearPolling();
                     toast.success(t("exec.allCompleted", "所有任务执行完成"));
+                    return;
                 }
             }
+
+            const elapsed = Date.now() - pollStartedAtRef.current;
+            if (elapsed >= MAX_AUTO_POLL_MS) {
+                clearPolling();
+                toast.warning(t("exec.pollingPaused", "任务仍在执行中，已暂停自动刷新，可手动点击刷新查看最新结果"));
+                return;
+            }
+
+            const nextDelay = elapsed < 60000 ? 2000 : 4000;
+            pollingTimerRef.current = setTimeout(() => {
+                void pollTaskResult(currentTaskId, sessionId);
+            }, nextDelay);
         } catch (err) {
+            if (pollSessionRef.current !== sessionId) {
+                return;
+            }
             console.error("轮询任务结果失败:", err);
-            clearPolling();
+            pollConsecutiveErrorsRef.current += 1;
+            if (pollConsecutiveErrorsRef.current >= MAX_CONSECUTIVE_POLL_ERRORS) {
+                clearPolling();
+                toast.warning(t("exec.pollingInterrupted", "轮询暂时中断，可点击刷新继续获取结果"));
+                return;
+            }
+            const retryDelay = Math.min(2000 * pollConsecutiveErrorsRef.current, 10000);
+            pollingTimerRef.current = setTimeout(() => {
+                void pollTaskResult(currentTaskId, sessionId);
+            }, retryDelay);
         }
     };
 
     // 开始轮询
-    const startPolling = (taskId: string) => {
+    const startPolling = (nextTaskId: string) => {
         // 先清理之前的轮询
         clearPolling();
 
+        if (polledTaskIdRef.current !== nextTaskId) {
+            polledTaskIdRef.current = nextTaskId;
+            resultsByClientRef.current = new Map();
+            orderedClientsRef.current = [];
+        }
+
+        const sessionId = pollSessionRef.current;
+        pollStartedAtRef.current = Date.now();
+        pollConsecutiveErrorsRef.current = 0;
         setPolling(true);
 
         // 首次立即执行
-        pollTaskResult(taskId);
-
-        // 设置定时轮询
-        pollingIntervalRef.current = setInterval(() => {
-            pollTaskResult(taskId);
-        }, 2000);
-
-        // 60秒后停止轮询并设置为超时状态
-        pollingTimeoutRef.current = setTimeout(() => {
-            // 将未完成的任务状态设置为超时
-            setResults(prevResults =>
-                prevResults.map(result =>
-                    result.finished_at === null
-                        ? { ...result, finished_at: new Date().toISOString(), exit_code: -1, result: "执行超时" }
-                        : result
-                )
-            );
-            clearPolling();
-            toast.warning(t("exec.pollingTimeout", "任务执行超时"));
-        }, 60000);
+        void pollTaskResult(nextTaskId, sessionId);
     };
 
     const executeCommand = async (usePasskey = false) => {
@@ -694,15 +746,32 @@ const ExecContent = () => {
             {results.length > 0 && (
                 <section className="space-y-4">
                     <Flex direction="column" gap="4">
-                        <Flex justify="between" align="start" gap="2" wrap="wrap">
-                            <h2 className="text-base font-semibold leading-6 text-foreground">
-                                {t("exec.results", "执行结果")}
-                            </h2>
-                            {taskId && (
-                                <Text size="2" color="gray">
-                                    {t("exec.task_id", { id: taskId })}
-                                </Text>
-                            )}
+                        <Flex justify="between" align="center" gap="2" wrap="wrap">
+                            <Flex align="center" gap="2">
+                                <h2 className="text-base font-semibold leading-6 text-foreground">
+                                    {t("exec.results", "执行结果")}
+                                </h2>
+                                <Badge color={results.every(r => r.finished_at !== null) ? "green" : "blue"} variant="soft">
+                                    {results.filter(r => r.finished_at !== null).length} / {results.length}
+                                </Badge>
+                            </Flex>
+                            <Flex align="center" gap="2">
+                                {taskId && !polling && results.some(r => r.finished_at === null) && (
+                                    <MuiButton
+                                        size="small"
+                                        variant="outlined"
+                                        onClick={() => startPolling(taskId)}
+                                        sx={{ textTransform: "none", borderRadius: "6px" }}
+                                    >
+                                        {t("common.refresh", "刷新")}
+                                    </MuiButton>
+                                )}
+                                {taskId && (
+                                    <Text size="2" color="gray">
+                                        {t("exec.task_id", { id: taskId })}
+                                    </Text>
+                                )}
+                            </Flex>
                         </Flex>
 
                         <div className="space-y-4">

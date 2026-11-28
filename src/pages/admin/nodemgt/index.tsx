@@ -94,6 +94,7 @@ import { confirmAdminPasskey } from "@/utils/webauthn";
 import { toast } from "sonner";
 import { AppDialogContent, Dialog, Flex } from "@/components/admin/ui";
 import { displayExpiryInput, inboundFirewallUnavailable, inboundNeedsFirewallGrant, moveAdjacentIDs, nodemgtErrorMessage, normalizeExpiryInput, outboundFieldsFromInbound, outboundPasswordFromInbound, outboundTagConflict, outboundTagFromInbound, randomInboundPort, randomRealityShortID, shareSNI, stripFirewallGrantFields, uuidForInbound } from "./inboundToOutbound";
+import { deliveryStatusOf, toastRouteAfterSync } from "./routeDeliveryToast";
 import { parseShareLink } from "./shareLink";
 import {
   emptyNodemgtTemplates,
@@ -840,6 +841,13 @@ function outboundForm(row?: any): FormMap {
   };
 }
 
+function routeUserIDsOf(row?: any): string[] {
+  if (Array.isArray(row?.user_ids)) {
+    return row.user_ids.map((item: any) => str(item)).filter(Boolean);
+  }
+  return csvIDs(str(row?.user_ids));
+}
+
 function routeForm(row?: any): FormMap {
   const strategy = chainStrategyOf(row?.strategy) === "failover" ? "failover" : "none";
   const backupDirect = row?.backup_direct === true;
@@ -859,6 +867,7 @@ function routeForm(row?: any): FormMap {
     protocol: str(row?.protocol),
     port: str(row?.port),
     source: str(row?.source),
+    user_ids: routeUserIDsOf(row).join(","),
     priority: str(row?.priority, "0"),
     enabled: row?.enabled === false ? "false" : "true",
   };
@@ -1025,6 +1034,7 @@ function inboundBusyOutsideChain(routes: any[], outbounds: any[]) {
   const outboundIDs = new Set<string>();
   for (const row of routes || []) {
     if (chainManaged(row)) continue;
+    if (routeUserIDsOf(row).length) continue;
     const id = str(row?.inbound_id);
     if (id) routeIDs.add(id);
   }
@@ -1169,6 +1179,7 @@ function routeUpsertBody(form: FormMap) {
     protocol: form.protocol,
     port: form.port,
     source: form.source,
+    user_ids: csvIDs(form.user_ids),
     priority: Number(form.priority || 0),
     enabled: form.enabled !== "false",
   };
@@ -2206,16 +2217,10 @@ function StatusChip({ value }: { value: string }) {
       ? "green"
       : value === "disabled" || value === "failed"
         ? "red"
-        : value === "pending" || value === "file_pending" || value === "expired" || value === "sent" || value === "saved"
+        : value === "pending" || value === "file_pending" || value === "expired" || value === "sent" || value === "saved" || value === "superseded"
           ? "orange"
           : "gray";
   return <Badge color={color}>{t(`nodemgt.status_${value}`, { defaultValue: value || "—" })}</Badge>;
-}
-
-function deliveryStatusOf(row?: any) {
-  const raw = String(row?.status || "").toLowerCase();
-  if (raw === "pending") return "saved";
-  return raw || "not_started";
 }
 
 function parseStamp(value: unknown) {
@@ -2435,6 +2440,65 @@ function DeliveryChip({ status, error }: { status?: string; error?: string }) {
   );
 }
 
+interface ConnectivityProbeState {
+  testing?: boolean;
+  ok?: boolean;
+  latency_ms?: number;
+  error?: string;
+  passed_count?: number;
+  total_count?: number;
+  detail?: string;
+}
+
+function connectivityErrorText(err: unknown, t: (key: string, opts?: any) => string): string {
+  const raw = err instanceof Error ? err.message : str(err);
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return t("nodemgt.connectivity_failed");
+  if (lower.includes("node offline")) return t("nodemgt.connectivity_err_offline");
+  if (lower.includes("probe timed out") || lower.includes("deadline exceeded")) return t("nodemgt.connectivity_err_timeout");
+  if (lower.includes("is disabled")) return t("nodemgt.connectivity_err_disabled");
+  if (lower.includes("core is not running") || lower.includes("no proxy core is running")) return t("nodemgt.connectivity_err_core_stopped");
+  if (lower.includes("too many concurrent")) return t("nodemgt.connectivity_err_busy");
+  return nodemgtErrorMessage(err, t);
+}
+
+function ConnectivityChip({ state }: { state?: ConnectivityProbeState }) {
+  const { t } = useTranslation();
+  if (!state) {
+    return (
+      <Typography component="span" variant="body2" color="text.secondary">
+        —
+      </Typography>
+    );
+  }
+  if (state.testing) {
+    return <Badge color="gray">{t("nodemgt.connectivity_testing")}</Badge>;
+  }
+  if (state.ok) {
+    const partial =
+      typeof state.total_count === "number" &&
+      state.total_count > 1 &&
+      typeof state.passed_count === "number" &&
+      state.passed_count < state.total_count;
+    const ms = state.latency_ms && state.latency_ms > 0 ? `${state.latency_ms} ms` : "OK";
+    const label =
+      typeof state.total_count === "number" && state.total_count > 1
+        ? `${state.passed_count ?? 0}/${state.total_count} · ${ms}`
+        : ms;
+    return (
+      <Badge color={partial ? "orange" : "green"} title={state.detail || undefined}>
+        {label}
+      </Badge>
+    );
+  }
+  const detail = state.detail || (state.error ? connectivityErrorText(state.error, t) : "");
+  return (
+    <Badge color="red" title={detail || undefined}>
+      {t("nodemgt.connectivity_failed")}
+    </Badge>
+  );
+}
+
 export default function PlusAdminPage() {
   const { t } = useTranslation();
   const { call } = useRPC2Call();
@@ -2500,7 +2564,8 @@ export default function PlusAdminPage() {
   const [sheet, setSheet] = useState<{ kind: SheetKind; form: FormMap } | null>(null);
   const [sheetTab, setSheetTab] = useState("basic");
   const [saving, setSaving] = useState(false);
-  const [secret, setSecret] = useState("");
+  const [outboundProbes, setOutboundProbes] = useState<Record<string, ConnectivityProbeState>>({});
+  const [chainProbes, setChainProbes] = useState<Record<string, ConnectivityProbeState>>({});
   const [preview, setPreview] = useState<SubPreview | null>(null);
   const [ipLog, setIpLog] = useState<any | null>(null);
   const [error, setError] = useState("");
@@ -2768,18 +2833,18 @@ export default function PlusAdminPage() {
     deliveryBusy || certBusy || rootBusy ? 3000 : null,
   );
 
-  const toastAfterSync = (nodeUUID: string | undefined, rows: any[]) => {
-    if (!nodeUUID) {
-      toast.success(t("nodemgt.saved"));
-      return;
-    }
-    const row = rows.find((item) => item.node_uuid === nodeUUID);
-    const status = deliveryStatusOf(row);
-    if (status === "failed") {
-      toast.error(nodemgtErrorMessage(row?.last_error, t) || t("nodemgt.delivery_failed"));
-      return;
-    }
-    toast.success(t(`nodemgt.delivery_${status}`));
+  const toastAfterSync = async (nodeUUID: string | undefined, rows: any[], operationId?: string, deliveryStatus?: string, lastError?: string) => {
+    await toastRouteAfterSync({
+      nodeUUID,
+      rows,
+      operationId,
+      deliveryStatus,
+      lastError,
+      t,
+      call,
+      toast,
+      errorMessage: nodemgtErrorMessage,
+    });
   };
 
   const deliveryByNode = useMemo(
@@ -2966,6 +3031,7 @@ export default function PlusAdminPage() {
   const sheetNode = sheet?.form.node_uuid || "";
   const sheetName = sheet?.form.name || "";
   const sheetInboundId = sheet?.form.inbound_id || "";
+  const sheetUserIds = sheet?.form.user_ids || "";
   const sheetOutboundId = sheet?.form.outbound_id || "";
   const sheetSourceInboundId = sheet?.form.source_inbound_id || "";
   const sheetSourceInboundIds = sheet?.form.source_inbound_ids || "";
@@ -3030,13 +3096,31 @@ export default function PlusAdminPage() {
     };
   }, [busyChainSources, chainInboundOptions, inboundBusyElsewhere, sheetBackupId, sheetLandingInboundIds, sheetSourceInboundIds, t]);
   const userOptions = useMemo(
-    () => users.filter((row) => !isRelayAccount(row)).map((row) => ({ value: row.id, label: row.username || row.id })),
+    () => users.filter((row) => !isRelayAccount(row)).map((row) => ({ value: row.id, label: row.display_name || row.username || row.id })),
     [users],
   );
   const userLabelById = useMemo(
     () => new Map(userOptions.map((item) => [item.value, item.label])),
     [userOptions],
   );
+  const routeUserOptions = useMemo(() => {
+    const granted = users.filter((row) => {
+      if (isRelayAccount(row)) return false;
+      if (!sheetInboundId) return true;
+      const ids = Array.isArray(row.inbound_ids) ? row.inbound_ids : [];
+      return ids.includes(sheetInboundId);
+    }).map((row) => ({ value: row.id, label: row.display_name || row.username || row.id }));
+    const selected = csvIDs(sheetUserIds);
+    const seen = new Set(granted.map((item) => item.value));
+    const extra = selected
+      .filter((id) => !seen.has(id))
+      .map((id) => {
+        const row = users.find((item) => item.id === id);
+        const name = row?.display_name || row?.username || userLabelById.get(id) || id;
+        return { value: id, label: `${name} (${t("nodemgt.route_user_unavailable")})` };
+      });
+    return [...granted, ...extra];
+  }, [sheetInboundId, sheetUserIds, t, userLabelById, users]);
   const planOptions = useMemo(
     () => [{ value: "", label: t("nodemgt.plan_none") }, ...plans.map((row) => ({ value: row.id, label: row.name }))],
     [plans, t],
@@ -3069,10 +3153,9 @@ export default function PlusAdminPage() {
       inboundOptions.filter((item) => {
         const row = inboundById.get(item.value);
         if (sheetNode && row?.node_uuid !== sheetNode) return false;
-        if (sheetKind === "route" && forwardingSourceInboundIDs.has(item.value) && item.value !== sheetInboundId) return false;
         return true;
       }),
-    [forwardingSourceInboundIDs, inboundById, inboundOptions, sheetInboundId, sheetKind, sheetNode],
+    [inboundById, inboundOptions, sheetNode],
   );
   const nodeOutboundOptions = useMemo(
     () =>
@@ -3337,6 +3420,105 @@ export default function PlusAdminPage() {
     patchNodemgtSnapshot({ templates: next });
   }, []);
 
+  const clearProbeState = (kind: "outbound" | "chain", id: string) => {
+    const key = str(id);
+    if (!key) return;
+    const setter = kind === "outbound" ? setOutboundProbes : setChainProbes;
+    setter((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const testOutboundConnectivity = async (row: any) => {
+    const id = str(row?.id);
+    if (!id) return;
+    setOutboundProbes((prev) => ({ ...prev, [id]: { testing: true } }));
+    try {
+      const res: any = await call("admin:nodemgt.outbound.test", { id });
+      const ok = Boolean(res?.ok);
+      const latency = Number(res?.latency_ms || 0);
+      const errMsg = str(res?.error);
+      const probeTarget = t("nodemgt.connectivity_probe_target", "探测目标");
+      const outName = str(row?.name) || str(res?.tag) || id;
+      const detail = ok
+        ? `${outName} → ${probeTarget}: ${latency} ms`
+        : `${outName} → ${probeTarget}: ${connectivityErrorText(errMsg, t)}`;
+      setOutboundProbes((prev) => ({
+        ...prev,
+        [id]: { testing: false, ok, latency_ms: latency, error: errMsg, detail },
+      }));
+      if (ok) {
+        toast.success(t("nodemgt.connectivity_ok", { ms: latency }));
+      } else {
+        toast.error(t("nodemgt.connectivity_err", { error: connectivityErrorText(errMsg, t) }));
+      }
+    } catch (err) {
+      const errMsg = connectivityErrorText(err, t);
+      setOutboundProbes((prev) => ({
+        ...prev,
+        [id]: { testing: false, ok: false, error: errMsg },
+      }));
+      toast.error(t("nodemgt.connectivity_err", { error: errMsg }));
+    }
+  };
+
+  const testChainConnectivity = async (row: any) => {
+    const id = str(row?.id);
+    if (!id) return;
+    setChainProbes((prev) => ({ ...prev, [id]: { testing: true } }));
+    try {
+      const res: any = await call("admin:nodemgt.chain.test", { id });
+      const ok = Boolean(res?.ok);
+      const latency = Number(res?.min_latency_ms || 0);
+      const passedCount = Number(res?.passed_count || 0);
+      const totalCount = Number(res?.total_count || 0);
+      const errMsg = str(res?.error);
+      const hopResults = Array.isArray(res?.results) ? res.results : [];
+      const probeTarget = t("nodemgt.connectivity_probe_target", "探测目标");
+      const detail = hopResults
+        .map((hop: any) => {
+          const from = nodeName(str(hop?.source_node_uuid));
+          const to = str(hop?.landing_name) || str(hop?.tag);
+          const status = hop?.ok
+            ? `${Number(hop?.latency_ms || 0)} ms`
+            : connectivityErrorText(hop?.error, t);
+          return `${from} → ${to} → ${probeTarget}: ${status}`;
+        })
+        .join("\n");
+      setChainProbes((prev) => ({
+        ...prev,
+        [id]: {
+          testing: false,
+          ok,
+          latency_ms: latency,
+          passed_count: passedCount,
+          total_count: totalCount,
+          error: errMsg,
+          detail,
+        },
+      }));
+      if (ok) {
+        toast.success(
+          totalCount > 1
+            ? t("nodemgt.connectivity_chain_ok", { passed: passedCount, total: totalCount, ms: latency })
+            : t("nodemgt.connectivity_ok", { ms: latency }),
+        );
+      } else {
+        toast.error(t("nodemgt.connectivity_err", { error: connectivityErrorText(errMsg, t) }));
+      }
+    } catch (err) {
+      const errMsg = connectivityErrorText(err, t);
+      setChainProbes((prev) => ({
+        ...prev,
+        [id]: { testing: false, ok: false, error: errMsg },
+      }));
+      toast.error(t("nodemgt.connectivity_err", { error: errMsg }));
+    }
+  };
+
   const save = async (firewallGrant?: string) => {
     if (!sheet) return;
     setSaving(true);
@@ -3419,10 +3601,6 @@ export default function PlusAdminPage() {
           status: form.enabled === "false" ? (form.status === "expired" ? "expired" : "disabled") : "active",
           extra_links: extraLinks,
         });
-        if (!form.id) {
-          const secret = str(saved?.secret);
-          if (secret) setSecret(secret);
-        }
       } else if (sheet.kind === "plan") {
         saved = await call("admin:nodemgt.plan.upsert", {
           id: form.id || undefined,
@@ -3483,7 +3661,7 @@ export default function PlusAdminPage() {
           setError(t("nodemgt.route_backup_required"));
           return;
         }
-        if (form.inbound_id && forwardingSourceInboundIDs.has(form.inbound_id)) {
+        if (form.inbound_id && forwardingSourceInboundIDs.has(form.inbound_id) && !csvIDs(form.user_ids).length) {
           setError(t("nodemgt.chain_in_use"));
           return;
         }
@@ -3530,12 +3708,18 @@ export default function PlusAdminPage() {
       }
       const row = upsertedRow(sheet.kind, saved);
       if (row) commitRows(SNAPSHOT_LIST_KEY[sheet.kind], (rows) => mergeById(rows, row));
+      if (sheet.kind === "outbound" || sheet.kind === "chain") {
+        clearProbeState(sheet.kind, str(row?.id || form.id));
+      }
       const nodeUUID = form.node_uuid || (sheet.kind === "chain" ? str(saved?.sources?.[0]?.source_node_uuid || saved?.landings?.[0]?.landing_node_uuid) : "");
       const syncsNode = sheet.kind === "inbound" || sheet.kind === "outbound" || sheet.kind === "route" || sheet.kind === "chain" || sheet.kind === "user" || sheet.kind === "cert" || sheet.kind === "node";
       closeSheet();
       const rows = await loadAfterChange();
-      if (syncsNode) toastAfterSync(nodeUUID, rows);
-      else toast.success(t("nodemgt.saved"));
+      if (syncsNode) {
+        await toastAfterSync(nodeUUID, rows, str(saved?.operation_id), str(saved?.delivery_status), str(saved?.last_error));
+      } else {
+        toast.success(t("nodemgt.saved"));
+      }
     } catch (err) {
       setError(localizeRemoteError(err instanceof Error ? err.message : "", t) || nodemgtErrorMessage(err, t, sheet.kind));
     } finally {
@@ -3565,6 +3749,8 @@ export default function PlusAdminPage() {
       if (method === "admin:nodemgt.inbound.delete") takeFirewallResult(raw);
       const key = DELETE_LIST_KEY[method];
       if (key) commitRows(key, (rows) => rows.filter((item) => str(item?.id) !== id));
+      if (method === "admin:nodemgt.outbound.delete") clearProbeState("outbound", id);
+      if (method === "admin:nodemgt.chain.delete") clearProbeState("chain", id);
       closeSheet();
       toast.success(t("nodemgt.saved"));
       void load({ force: true, reload: true }).catch(() => undefined);
@@ -3610,7 +3796,10 @@ export default function PlusAdminPage() {
       }
       const next = upsertedRow(kind, saved);
       if (next) commitRows(SNAPSHOT_LIST_KEY[kind], (rows) => mergeById(rows, next));
-      toastAfterSync(row.node_uuid, await loadAfterChange());
+      if (kind === "outbound" || kind === "chain") {
+        clearProbeState(kind, str(next?.id || row?.id));
+      }
+      await toastAfterSync(row.node_uuid, await loadAfterChange(), str(saved?.operation_id), str(saved?.delivery_status), str(saved?.last_error));
     } catch (err) {
       toast.error(localizeRemoteError(err instanceof Error ? err.message : "", t) || nodemgtErrorMessage(err, t));
     }
@@ -4309,18 +4498,31 @@ export default function PlusAdminPage() {
                   const cmd = chainDeliveryCmd(row, delivery);
                   return <DeliveryChip status={inboundDeliveryOf(row, cmd)} error={inboundTouched(row, cmd) ? cmd?.last_error : undefined} />;
                 } },
+                { key: "connectivity", label: t("nodemgt.col_connectivity"), render: (row) => <ConnectivityChip state={chainProbes[row.id]} /> },
                 { key: "enabled", label: t("nodemgt.col_enabled"), render: (row) => <EnableSwitch checked={row.enabled !== false} onChange={(next) => void toggleRowEnabled("chain", row, next)} /> },
                 {
                   key: "actions",
                   label: t("nodemgt.col_actions"),
-                  render: (row) => (
-                    <RowActions>
-                      <IconButton size="small" aria-label={t("nodemgt.edit")} onClick={() => openEdit("chain", row)}>
-                        <Pencil size={16} />
-                      </IconButton>
-                      <DeleteButton onClick={() => void removeRow("admin:nodemgt.chain.delete", row.id)} />
-                    </RowActions>
-                  ),
+                  render: (row) => {
+                    const probe = chainProbes[row.id];
+                    return (
+                      <RowActions>
+                        <IconButton
+                          size="small"
+                          aria-label={t("nodemgt.test_connectivity")}
+                          title={t("nodemgt.test_connectivity")}
+                          disabled={Boolean(probe?.testing) || row.enabled === false}
+                          onClick={() => void testChainConnectivity(row)}
+                        >
+                          <Activity size={16} className={probe?.testing ? "animate-pulse" : undefined} />
+                        </IconButton>
+                        <IconButton size="small" aria-label={t("nodemgt.edit")} onClick={() => openEdit("chain", row)}>
+                          <Pencil size={16} />
+                        </IconButton>
+                        <DeleteButton onClick={() => void removeRow("admin:nodemgt.chain.delete", row.id)} />
+                      </RowActions>
+                    );
+                  },
                 },
               ]}
             />
@@ -4339,18 +4541,31 @@ export default function PlusAdminPage() {
                   const cmd = nodeDelivery(row.node_uuid);
                   return <DeliveryChip status={inboundDeliveryOf(row, cmd)} error={inboundTouched(row, cmd) ? cmd?.last_error : undefined} />;
                 } },
+                { key: "connectivity", label: t("nodemgt.col_connectivity"), render: (row) => <ConnectivityChip state={outboundProbes[row.id]} /> },
                 { key: "enabled", label: t("nodemgt.col_enabled"), render: (row) => <EnableSwitch checked={row.enabled !== false} onChange={(next) => void toggleRowEnabled("outbound", row, next)} /> },
                 {
                   key: "actions",
                   label: t("nodemgt.col_actions"),
-                  render: (row) => (
-                    <RowActions>
-                      <IconButton size="small" aria-label={t("nodemgt.edit")} onClick={() => openEdit("outbound", row)}>
-                        <Pencil size={16} />
-                      </IconButton>
-                      <DeleteButton onClick={() => void removeRow("admin:nodemgt.outbound.delete", row.id)} />
-                    </RowActions>
-                  ),
+                  render: (row) => {
+                    const probe = outboundProbes[row.id];
+                    return (
+                      <RowActions>
+                        <IconButton
+                          size="small"
+                          aria-label={t("nodemgt.test_connectivity")}
+                          title={t("nodemgt.test_connectivity")}
+                          disabled={Boolean(probe?.testing) || row.enabled === false}
+                          onClick={() => void testOutboundConnectivity(row)}
+                        >
+                          <Activity size={16} className={probe?.testing ? "animate-pulse" : undefined} />
+                        </IconButton>
+                        <IconButton size="small" aria-label={t("nodemgt.edit")} onClick={() => openEdit("outbound", row)}>
+                          <Pencil size={16} />
+                        </IconButton>
+                        <DeleteButton onClick={() => void removeRow("admin:nodemgt.outbound.delete", row.id)} />
+                      </RowActions>
+                    );
+                  },
                 },
               ]}
             />
@@ -4366,12 +4581,22 @@ export default function PlusAdminPage() {
                 {
                   key: "inbound",
                   label: t("nodemgt.col_inbound"),
-                  width: "18%",
+                  width: "14%",
                   render: (row) => (
                     <CellEllipsis
                       value={inboundLabelById.get(row.inbound_id) || t("nodemgt.route_all_inbounds")}
                     />
                   ),
+                },
+                {
+                  key: "users",
+                  label: t("nodemgt.route_match_users"),
+                  width: "12%",
+                  render: (row) => {
+                    const ids = routeUserIDsOf(row);
+                    if (!ids.length) return <CellEllipsis value={t("nodemgt.route_all_users")} />;
+                    return <CellEllipsis value={ids.map((id) => userLabelById.get(id) || id).join("、")} />;
+                  },
                 },
                 {
                   key: "outbound",
@@ -5577,7 +5802,7 @@ export default function PlusAdminPage() {
             <SelectField
               label={t("nodemgt.col_node")}
               value={sheet.form.node_uuid}
-              onChange={(value) => setForm({ node_uuid: value, inbound_id: "", outbound_id: "", backup_id: "" })}
+              onChange={(value) => setForm({ node_uuid: value, inbound_id: "", outbound_id: "", backup_id: "", user_ids: "" })}
               options={nodeOptions.length ? nodeOptions : [{ value: "", label: t("nodemgt.no_nodes") }]}
               helper={t("nodemgt.node_help")}
               searchable
@@ -5586,9 +5811,25 @@ export default function PlusAdminPage() {
             <SelectField
               label={t("nodemgt.col_inbound")}
               value={sheet.form.inbound_id}
-              onChange={(value) => setForm({ inbound_id: value })}
+              onChange={(value) => {
+                const keep = csvIDs(sheet.form.user_ids).filter((id) => {
+                  const row = users.find((item) => item.id === id);
+                  const ids = Array.isArray(row?.inbound_ids) ? row.inbound_ids : [];
+                  return Boolean(value) && ids.includes(value);
+                });
+                setForm({ inbound_id: value, user_ids: keep.join(",") });
+              }}
               options={nodeInboundOptions}
               helper={t("nodemgt.route_inbound_help")}
+              searchable
+            />
+            <MultiSelectField
+              label={t("nodemgt.route_match_users")}
+              value={csvIDs(sheet.form.user_ids)}
+              onChange={(value) => setForm({ user_ids: value.join(",") })}
+              options={routeUserOptions}
+              helper={sheet.form.inbound_id ? t("nodemgt.route_match_users_help") : t("nodemgt.route_user_inbound_required")}
+              emptyLabel={t("nodemgt.route_all_users")}
               searchable
             />
             <SelectField
@@ -5797,28 +6038,6 @@ export default function PlusAdminPage() {
           </Flex>
         </AppDialogContent>
       </Dialog.Root>
-
-      <SettingsSheetDialog
-        open={Boolean(secret)}
-        onClose={() => setSecret("")}
-        title={t("nodemgt.issue_cred")}
-        actions={
-          <SettingsSheetActions
-            onCancel={() => setSecret("")}
-            onConfirm={() => {
-              void writeClipboardText(secret).then(
-                () => toast.success(t("nodemgt.copied")),
-                () => toast.error(t("nodemgt.copy_failed")),
-              );
-            }}
-            cancelLabel={t("common.close")}
-            confirmLabel={t("nodemgt.copy_link")}
-          />
-        }
-      >
-        <Typography color="text.secondary" sx={{ fontSize: 13 }}>{t("nodemgt.secret_once")}</Typography>
-        <TextField size="small" fullWidth value={secret} slotProps={{ input: { readOnly: true } }} sx={settingsFieldSx} />
-      </SettingsSheetDialog>
 
       <SettingsSheetDialog
         open={Boolean(preview)}

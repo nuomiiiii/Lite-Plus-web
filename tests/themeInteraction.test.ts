@@ -182,3 +182,10 @@ test("theme, site backup, and install staged-progress copy is present in every l
     assert.equal(typeof locale.install.phase_redirect_countdown, "string");
   }
 });
+
+test("theme settings derives active state reactively from currentTheme", () => {
+  assert.match(themeSettingsSource, /const resolvedThemes = useMemo/);
+  assert.match(themeSettingsSource, /resolvedThemes\.map\(/);
+  assert.match(themeSettingsSource, /const resolvedSelectedTheme = useMemo/);
+  assert.doesNotMatch(themeSettingsSource, /\[currentTheme,\s*settingsLoading,\s*themes\.length\]/);
+});

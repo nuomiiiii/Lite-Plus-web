@@ -21,9 +21,24 @@ export const ADMIN_NODE_LIVE_INTERVAL_MS = 5000;
 
 type AdminNodeLiveDataValue = {
   liveData: LiveDataResponse | null;
+  onlineSet: ReadonlySet<string>;
   available: boolean;
   subscribe: () => () => void;
+  subscribeOnlineOnly: () => () => void;
 };
+
+const EMPTY_ONLINE_SET: ReadonlySet<string> = new Set<string>();
+
+function sameOnlineSet(
+  previous: ReadonlySet<string>,
+  online: readonly string[],
+): boolean {
+  if (previous.size !== online.length) return false;
+  for (let i = 0; i < online.length; i += 1) {
+    if (!previous.has(online[i])) return false;
+  }
+  return true;
+}
 
 const AdminNodeLiveDataContext = createContext<AdminNodeLiveDataValue | null>(
   null,
@@ -56,7 +71,9 @@ function AdminNodeLiveDataPoller({ children }: { children: ReactNode }) {
     loggedOut ? false : cachedAvailable,
   );
   const [hasSubscribers, setHasSubscribers] = useState(false);
-  const subscribersRef = useRef(0);
+  const [needsFullMetrics, setNeedsFullMetrics] = useState(false);
+  const fullSubscribersRef = useRef(0);
+  const onlineOnlySubscribersRef = useRef(0);
   const liveDataRef = useRef<LiveDataResponse | null>(
     loggedOut ? null : cachedLiveData,
   );
@@ -69,16 +86,33 @@ function AdminNodeLiveDataPoller({ children }: { children: ReactNode }) {
     setAvailable(false);
   }, [loggedOut]);
 
-  const subscribe = useCallback(() => {
-    subscribersRef.current += 1;
-    setHasSubscribers(true);
-    return () => {
-      subscribersRef.current = Math.max(0, subscribersRef.current - 1);
-      if (subscribersRef.current === 0) {
-        setHasSubscribers(false);
-      }
-    };
+  const syncSubscriberFlags = useCallback(() => {
+    setHasSubscribers(
+      fullSubscribersRef.current + onlineOnlySubscribersRef.current > 0,
+    );
+    setNeedsFullMetrics(fullSubscribersRef.current > 0);
   }, []);
+
+  const subscribe = useCallback(() => {
+    fullSubscribersRef.current += 1;
+    syncSubscriberFlags();
+    return () => {
+      fullSubscribersRef.current = Math.max(0, fullSubscribersRef.current - 1);
+      syncSubscriberFlags();
+    };
+  }, [syncSubscriberFlags]);
+
+  const subscribeOnlineOnly = useCallback(() => {
+    onlineOnlySubscribersRef.current += 1;
+    syncSubscriberFlags();
+    return () => {
+      onlineOnlySubscribersRef.current = Math.max(
+        0,
+        onlineOnlySubscribersRef.current - 1,
+      );
+      syncSubscriberFlags();
+    };
+  }, [syncSubscriberFlags]);
 
   useEffect(() => {
     if (!hasSubscribers) return;
@@ -107,12 +141,39 @@ function AdminNodeLiveDataPoller({ children }: { children: ReactNode }) {
       running = true;
       let unauthorized = false;
       try {
-        const result = await call<
-          { compact: true },
-          Record<string, unknown>
-        >("common:getNodesLatestStatus", { compact: true });
-        if (stopped) return;
-        const next = mergeLatestStatus(result, liveDataRef.current);
+        let next: LiveDataResponse;
+        if (needsFullMetrics) {
+          const result = await call<
+            { compact: true },
+            Record<string, unknown>
+          >("common:getNodesLatestStatus", { compact: true });
+          if (stopped) return;
+          next = mergeLatestStatus(result, liveDataRef.current);
+        } else {
+          const result = await call<
+            { online_only: true },
+            { online?: unknown }
+          >("common:getNodesLatestStatus", { online_only: true });
+          if (stopped) return;
+          const nextOnline = Array.isArray(result?.online)
+            ? result.online.filter((id): id is string => typeof id === "string")
+            : [];
+          const prev = liveDataRef.current;
+          const prevOnline = prev?.data.online ?? [];
+          const unchanged =
+            prev !== null &&
+            prevOnline.length === nextOnline.length &&
+            nextOnline.every((id, index) => id === prevOnline[index]);
+          next = unchanged
+            ? prev
+            : {
+                data: {
+                  online: nextOnline,
+                  data: prev?.data.data ?? {},
+                },
+                status: "ok",
+              };
+        }
         if (next !== liveDataRef.current) {
           liveDataRef.current = next;
           cachedLiveData = next;
@@ -156,11 +217,32 @@ function AdminNodeLiveDataPoller({ children }: { children: ReactNode }) {
       clearTimer();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [call, hasSubscribers, loggedOut]);
+  }, [call, hasSubscribers, loggedOut, needsFullMetrics]);
+
+  const onlineSetRef = useRef<ReadonlySet<string>>(
+    loggedOut
+      ? EMPTY_ONLINE_SET
+      : cachedLiveData?.data.online?.length
+        ? new Set(cachedLiveData.data.online)
+        : EMPTY_ONLINE_SET,
+  );
+  const onlineSet = useMemo(() => {
+    const list = liveData?.data.online;
+    if (!list || list.length === 0) {
+      onlineSetRef.current = EMPTY_ONLINE_SET;
+      return EMPTY_ONLINE_SET;
+    }
+    if (sameOnlineSet(onlineSetRef.current, list)) {
+      return onlineSetRef.current;
+    }
+    const next = new Set(list);
+    onlineSetRef.current = next;
+    return next;
+  }, [liveData]);
 
   const value = useMemo(
-    () => ({ liveData, available, subscribe }),
-    [liveData, available, subscribe],
+    () => ({ liveData, onlineSet, available, subscribe, subscribeOnlineOnly }),
+    [liveData, onlineSet, available, subscribe, subscribeOnlineOnly],
   );
 
   return createElement(
@@ -187,7 +269,19 @@ export function useAdminNodeLiveData() {
       "useAdminNodeLiveData must be used within AdminNodeLiveDataProvider",
     );
   }
-  const { subscribe, liveData, available } = context;
+  const { subscribe, liveData, onlineSet, available } = context;
   useEffect(() => subscribe(), [subscribe]);
-  return { liveData, available };
+  return { liveData, onlineSet, available };
+}
+
+export function useAdminNodeOnlineStatus() {
+  const context = useContext(AdminNodeLiveDataContext);
+  if (!context) {
+    throw new Error(
+      "useAdminNodeOnlineStatus must be used within AdminNodeLiveDataProvider",
+    );
+  }
+  const { subscribeOnlineOnly, onlineSet, available } = context;
+  useEffect(() => subscribeOnlineOnly(), [subscribeOnlineOnly]);
+  return { onlineSet, available };
 }

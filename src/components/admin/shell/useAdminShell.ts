@@ -13,6 +13,7 @@ import { ADMIN_HOVER_PRELOAD_DELAY_MS } from "@/utils/adminPreload";
 import { isSelfUpdatePreview } from "@/utils/guidePreview";
 import { fetchThemeManifest } from "@/utils/themeManifest";
 import { clearAdminNodeLiveDataCache } from "@/hooks/use-admin-node-live-data";
+import { clearNodeDetailsCache } from "@/contexts/NodeDetailsContext";
 import { clearStoredRemoteGrant } from "@/utils/remoteSession";
 import {
   getThemeConfigurationType,
@@ -543,5 +544,6 @@ export function useAdminShell() {
 export function logout() {
   clearStoredRemoteGrant();
   clearAdminNodeLiveDataCache();
+  clearNodeDetailsCache();
   window.open("/api/logout", "_self");
 }
