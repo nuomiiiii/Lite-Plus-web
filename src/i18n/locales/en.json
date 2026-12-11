@@ -2056,7 +2056,7 @@
     "node_xray_doh": "Xray DoH",
     "node_xray_doh_add": "Add address",
     "node_xray_doh_address": "DoH address {{number}}",
-    "node_xray_doh_help": "Leave blank to use system DNS. Embedded Xray queries configured addresses directly. Requires an updated Agent.",
+    "node_xray_doh_help": "Xray tries these addresses in order, then uses system DNS if they all fail. Use https+local:// for direct queries. Requires an updated Agent.",
     "node_xray_doh_invalid": "Enter a valid HTTPS DoH URL.",
     "node_xray_doh_remove": "Remove DoH address {{number}}",
     "not_found": "That record was not found.",

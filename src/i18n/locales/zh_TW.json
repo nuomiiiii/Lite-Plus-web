@@ -2056,7 +2056,7 @@
     "node_xray_doh": "Xray DoH",
     "node_xray_doh_add": "新增位址",
     "node_xray_doh_address": "DoH 位址 {{number}}",
-    "node_xray_doh_help": "留空則使用系統 DNS。設定後由內嵌 Xray 直接查詢，需要新版 Agent。",
+    "node_xray_doh_help": "Xray 依序嘗試這些位址，全部失敗後使用系統 DNS。需要直連時使用 https+local://，需要新版 Agent。",
     "node_xray_doh_invalid": "請輸入有效的 HTTPS DoH 位址。",
     "node_xray_doh_remove": "移除 DoH 位址 {{number}}",
     "not_found": "找不到這筆記錄。",
