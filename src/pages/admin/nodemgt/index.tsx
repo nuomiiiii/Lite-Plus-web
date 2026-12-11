@@ -312,6 +312,7 @@ function nodeForm(row?: any): FormMap {
     id: nodeUUID,
     node_uuid: nodeUUID,
     dial_stack: normalizeDialStack(row?.dial_stack),
+    xray_doh: Array.isArray(row?.xray_doh) ? row.xray_doh.join("\n") : "",
   };
 }
 
@@ -3040,6 +3041,7 @@ export default function PlusAdminPage() {
           node_uuid: node.value,
           name: node.label,
           dial_stack: normalizeDialStack(nodeProfileByUuid.get(node.value)?.dial_stack),
+          xray_doh: nodeProfileByUuid.get(node.value)?.xray_doh,
           status,
           last_error: status === "failed" ? cmd?.last_error : undefined,
           updated_at: cmd?.updated_at || cmd?.created_at,
@@ -3775,6 +3777,7 @@ export default function PlusAdminPage() {
         saved = await call("admin:nodemgt.node.upsert", {
           node_uuid: form.node_uuid,
           dial_stack: normalizeDialStack(form.dial_stack),
+          xray_doh: (form.xray_doh || "").split(/\s+/).filter(Boolean),
         });
       }
       const row = upsertedRow(sheet.kind, saved);
@@ -6126,6 +6129,14 @@ export default function PlusAdminPage() {
               onChange={(value) => setForm({ dial_stack: value })}
               options={DIAL_STACKS.map((value) => ({ value, label: t(`nodemgt.stack_${value}`) }))}
               helper={t("nodemgt.dial_stack_help")}
+            />
+            <Field
+              label={t("nodemgt.node_xray_doh")}
+              value={sheet.form.xray_doh}
+              onChange={(value) => setForm({ xray_doh: value })}
+              helper={t("nodemgt.node_xray_doh_help")}
+              placeholder="https://223.5.5.5/dns-query"
+              multiline
             />
           </SheetPane>
         ) : null}
