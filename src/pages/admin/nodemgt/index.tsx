@@ -5968,7 +5968,7 @@ export default function PlusAdminPage() {
             {sheet.form.mode === "reverse" ? (
               <>
                 <SelectField
-                  label={t("nodemgt.chain_reverse_source")}
+                  label={t("nodemgt.chain_sources")}
                   value={sheet.form.source_inbound_ids}
                   onChange={(value) => setForm({ source_inbound_ids: value, home_node_uuid: "" })}
                   options={chainSourceOptions.filter((option) => {
