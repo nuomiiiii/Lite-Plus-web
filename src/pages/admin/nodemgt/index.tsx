@@ -2464,6 +2464,13 @@ interface ConnectivityProbeState {
   detail?: string;
 }
 
+interface ReverseProbeResult {
+  ok: boolean;
+  checked_at: string;
+  exit_ip?: string;
+  error?: string;
+}
+
 function connectivityErrorText(err: unknown, t: (key: string, opts?: any) => string): string {
   const raw = err instanceof Error ? err.message : str(err);
   const lower = raw.trim().toLowerCase();
@@ -2473,6 +2480,10 @@ function connectivityErrorText(err: unknown, t: (key: string, opts?: any) => str
   if (lower.includes("is disabled")) return t("nodemgt.connectivity_err_disabled");
   if (lower.includes("core is not running") || lower.includes("no proxy core is running")) return t("nodemgt.connectivity_err_core_stopped");
   if (lower.includes("too many concurrent")) return t("nodemgt.connectivity_err_busy");
+  if (lower.includes("reverse tunnel is disconnected")) return t("nodemgt.reverse_probe_disconnected");
+  if (lower.includes("reverse tunnel configuration is not applied")) return t("nodemgt.reverse_probe_not_applied");
+  if (lower.includes('unsupported control kind "testreverse"')) return t("nodemgt.reverse_probe_upgrade");
+  if (lower.includes("chain_reverse_probe_changed")) return t("nodemgt.reverse_probe_changed");
   return nodemgtErrorMessage(err, t);
 }
 
@@ -2510,6 +2521,36 @@ function ConnectivityChip({ state }: { state?: ConnectivityProbeState }) {
     <Badge color="red" title={detail || undefined}>
       {t("nodemgt.connectivity_failed")}
     </Badge>
+  );
+}
+
+function ReverseConnectivity({
+  enabled,
+  testing,
+  result,
+}: {
+  enabled: boolean;
+  testing?: boolean;
+  result?: ReverseProbeResult;
+}) {
+  const { t } = useTranslation();
+  if (!enabled) return <Badge color="gray">{t("nodemgt.reverse_probe_disabled")}</Badge>;
+  if (testing) return <Badge color="gray">{t("nodemgt.connectivity_testing")}</Badge>;
+  if (!result) return <Badge color="gray">{t("nodemgt.reverse_probe_pending")}</Badge>;
+  return (
+    <div className="flex flex-col items-start gap-1">
+      <Badge color={result.ok ? "green" : "red"} title={result.error ? connectivityErrorText(result.error, t) : undefined}>
+        {t(result.ok ? "nodemgt.reverse_probe_ok" : "nodemgt.connectivity_failed")}
+      </Badge>
+      {result.exit_ip && (
+        <Typography variant="body2" color="text.secondary">
+          {t("nodemgt.reverse_probe_exit", { ip: result.exit_ip })}
+        </Typography>
+      )}
+      <Typography variant="caption" color="text.secondary">
+        {t("nodemgt.reverse_probe_checked_at", { time: formatWhen(result.checked_at) })}
+      </Typography>
+    </div>
   );
 }
 
@@ -3489,6 +3530,14 @@ export default function PlusAdminPage() {
     setChainProbes((prev) => ({ ...prev, [id]: { testing: true } }));
     try {
       const res: any = await call("admin:nodemgt.chain.test", { id });
+      if (row.mode === "reverse" && res?.reverse_probe) {
+        const result: ReverseProbeResult = res.reverse_probe;
+        commitRows("chains", (rows) => rows.map((current) => (
+          current.id === id && current.updated_at === row.updated_at
+            ? { ...current, reverse_probe: result }
+            : current
+        )));
+      }
       const ok = Boolean(res?.ok);
       const latency = Number(res?.min_latency_ms || 0);
       const passedCount = Number(res?.passed_count || 0);
@@ -4535,7 +4584,12 @@ export default function PlusAdminPage() {
                   const cmd = chainDeliveryCmd(row, delivery);
                   return <DeliveryChip status={inboundDeliveryOf(row, cmd)} error={inboundTouched(row, cmd) ? cmd?.last_error : undefined} />;
                 } },
-                { key: "connectivity", label: t("nodemgt.col_connectivity"), render: (row) => <ConnectivityChip state={chainProbes[row.id]} /> },
+                {
+                  key: "connectivity", label: t("nodemgt.col_connectivity"),
+                  render: (row) => row.mode === "reverse"
+                    ? <ReverseConnectivity enabled={row.enabled !== false} testing={chainProbes[row.id]?.testing} result={row.reverse_probe} />
+                    : <ConnectivityChip state={chainProbes[row.id]} />,
+                },
                 { key: "enabled", label: t("nodemgt.col_enabled"), render: (row) => <EnableSwitch checked={row.enabled !== false} onChange={(next) => void toggleRowEnabled("chain", row, next)} /> },
                 {
                   key: "actions",
@@ -4548,7 +4602,7 @@ export default function PlusAdminPage() {
                           size="small"
                           aria-label={t("nodemgt.test_connectivity")}
                           title={t("nodemgt.test_connectivity")}
-                          disabled={row.mode === "reverse" || Boolean(probe?.testing) || row.enabled === false}
+                          disabled={Boolean(probe?.testing) || row.enabled === false}
                           onClick={() => void testChainConnectivity(row)}
                         >
                           <Activity size={16} className={probe?.testing ? "animate-pulse" : undefined} />
