@@ -1921,6 +1921,66 @@ function ProxyAccountsEditor({
   );
 }
 
+function XrayDoHEditor({ value, onChange }: { value: string; onChange: (next: string) => void }) {
+  const { t } = useTranslation();
+  const rows = value.split("\n");
+  const setRows = (next: string[]) => onChange(next.join("\n"));
+  return (
+    <Stack spacing={1}>
+      <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
+        <Typography sx={{ fontSize: 13, fontWeight: 700 }}>{t("nodemgt.node_xray_doh")}</Typography>
+        <Button
+          size="small"
+          variant="text"
+          startIcon={<Plus size={16} />}
+          onClick={() => setRows([...rows, ""])}
+          sx={{ minHeight: 32, px: 1, fontSize: 13, fontWeight: 600, textTransform: "none" }}
+        >
+          {t("nodemgt.node_xray_doh_add")}
+        </Button>
+      </Box>
+      {rows.map((address, index) => (
+        <Box key={index} sx={{ display: "flex", alignItems: "center", gap: 1, minWidth: 0 }}>
+          <TextField
+            size="small"
+            fullWidth
+            hiddenLabel
+            value={address}
+            placeholder="https://223.5.5.5/dns-query"
+            slotProps={{
+              htmlInput: {
+                "aria-label": t("nodemgt.node_xray_doh_address", { number: index + 1 }),
+                inputMode: "url",
+                spellCheck: false,
+              },
+            }}
+            onChange={(event) => setRows(rows.map((item, row) => row === index ? event.target.value : item))}
+            onPaste={(event) => {
+              const pasted = event.clipboardData.getData("text").split(/\s+/).filter(Boolean);
+              if (pasted.length < 2) return;
+              event.preventDefault();
+              setRows([...rows.slice(0, index), ...pasted, ...rows.slice(index + 1)]);
+            }}
+            sx={sheetInputSx}
+          />
+          <IconButton
+            size="small"
+            color="error"
+            aria-label={t("nodemgt.node_xray_doh_remove", { number: index + 1 })}
+            onClick={() => setRows(rows.filter((_, row) => row !== index))}
+            disabled={rows.length === 1 && !address}
+          >
+            <Trash size={16} />
+          </IconButton>
+        </Box>
+      ))}
+      <Typography color="text.secondary" sx={{ fontSize: 12, lineHeight: 1.5 }}>
+        {t("nodemgt.node_xray_doh_help")}
+      </Typography>
+    </Stack>
+  );
+}
+
 function ExtraLinksEditor({
   value,
   onChange,
@@ -6130,13 +6190,9 @@ export default function PlusAdminPage() {
               options={DIAL_STACKS.map((value) => ({ value, label: t(`nodemgt.stack_${value}`) }))}
               helper={t("nodemgt.dial_stack_help")}
             />
-            <Field
-              label={t("nodemgt.node_xray_doh")}
+            <XrayDoHEditor
               value={sheet.form.xray_doh}
               onChange={(value) => setForm({ xray_doh: value })}
-              helper={t("nodemgt.node_xray_doh_help")}
-              placeholder="https://223.5.5.5/dns-query"
-              multiline
             />
           </SheetPane>
         ) : null}
