@@ -2538,7 +2538,7 @@ function ReverseConnectivity({
   if (testing) return <Badge color="gray">{t("nodemgt.connectivity_testing")}</Badge>;
   if (!result) return <Badge color="gray">{t("nodemgt.reverse_probe_pending")}</Badge>;
   return (
-    <div className="flex flex-col items-start gap-1">
+    <div className="flex min-w-0 flex-col items-start gap-1 whitespace-normal [overflow-wrap:anywhere]">
       <Badge color={result.ok ? "green" : "red"} title={result.error ? connectivityErrorText(result.error, t) : undefined}>
         {t(result.ok ? "nodemgt.reverse_probe_ok" : "nodemgt.connectivity_failed")}
       </Badge>
@@ -2547,7 +2547,7 @@ function ReverseConnectivity({
           {t("nodemgt.reverse_probe_exit", { ip: result.exit_ip })}
         </Typography>
       )}
-      <Typography variant="caption" color="text.secondary">
+      <Typography component="time" dateTime={result.checked_at} variant="caption" color="text.secondary">
         {t("nodemgt.reverse_probe_checked_at", { time: formatWhen(result.checked_at) })}
       </Typography>
     </div>
@@ -4530,29 +4530,29 @@ export default function PlusAdminPage() {
               loading={loading}
               rows={listPager.pageItems}
               columns={[
-                { key: "name", label: t("nodemgt.col_name"), width: "16%", render: (row) => <CellEllipsis value={str(row.name)} /> },
+                { key: "name", label: t("nodemgt.col_name"), width: "10%", render: (row) => <CellEllipsis value={str(row.name)} /> },
                 {
                   key: "sources",
                   label: t("nodemgt.col_sources"),
-                  width: "18%",
+                  width: "10%",
                   render: (row) => <InboundOverflow names={row.source_names || []} />,
                 },
                 {
                   key: "landings",
                   label: t("nodemgt.col_landings"),
-                  width: "18%",
+                  width: "10%",
                   render: (row) => <InboundOverflow names={row.mode === "reverse" ? [nodeName(row.home_node_uuid)] : row.landing_names || []} />,
                 },
                 {
                   key: "strategy",
                   label: t("nodemgt.chain_strategy"),
-                  width: "10%",
+                  width: "7.5%",
                   render: (row) => t(row.mode === "reverse" ? "nodemgt.chain_reverse" : chainStrategyLabelKey(row.strategy)),
                 },
                 {
                   key: "backup",
                   label: t("nodemgt.chain_backup"),
-                  width: "10%",
+                  width: "7.5%",
                   render: (row) => {
                     if (chainStrategyOf(row.strategy) !== "failover") return "—";
                     if (row.backup_direct) return t("nodemgt.builtin_direct");
@@ -4562,10 +4562,10 @@ export default function PlusAdminPage() {
                 {
                   key: "fallback",
                   label: t("nodemgt.chain_fallback_col"),
-                  width: "10%",
+                  width: "7.5%",
                   render: (row) => (row.fallback_direct ? t("nodemgt.builtin_direct") : "—"),
                 },
-                { key: "delivery", label: t("nodemgt.col_delivery"), render: (row) => {
+                { key: "delivery", label: t("nodemgt.col_delivery"), width: "8%", render: (row) => {
                   if (row.mode === "reverse") return (
                     <div className="flex flex-wrap gap-1">
                       {chainNodeIDs(row).map((id) => {
@@ -4585,15 +4585,16 @@ export default function PlusAdminPage() {
                   return <DeliveryChip status={inboundDeliveryOf(row, cmd)} error={inboundTouched(row, cmd) ? cmd?.last_error : undefined} />;
                 } },
                 {
-                  key: "connectivity", label: t("nodemgt.col_connectivity"),
+                  key: "connectivity", label: t("nodemgt.col_connectivity"), width: "18%", minWidth: 176,
                   render: (row) => row.mode === "reverse"
                     ? <ReverseConnectivity enabled={row.enabled !== false} testing={chainProbes[row.id]?.testing} result={row.reverse_probe} />
                     : <ConnectivityChip state={chainProbes[row.id]} />,
                 },
-                { key: "enabled", label: t("nodemgt.col_enabled"), render: (row) => <EnableSwitch checked={row.enabled !== false} onChange={(next) => void toggleRowEnabled("chain", row, next)} /> },
+                { key: "enabled", label: t("nodemgt.col_enabled"), width: "6.5%", render: (row) => <EnableSwitch checked={row.enabled !== false} onChange={(next) => void toggleRowEnabled("chain", row, next)} /> },
                 {
                   key: "actions",
                   label: t("nodemgt.col_actions"),
+                  width: "15%",
                   render: (row) => {
                     const probe = chainProbes[row.id];
                     return (
@@ -6277,6 +6278,7 @@ type RecordColumn = {
   key: string;
   label: string;
   width?: string;
+  minWidth?: number;
   fit?: boolean;
   render?: (row: any) => ReactNode;
 };
@@ -6318,6 +6320,7 @@ function columnClassName(column: RecordColumn) {
 }
 
 function columnMinWidth(column: RecordColumn) {
+  if (column.minWidth !== undefined) return column.minWidth;
   switch (column.key) {
     case "actions":
       return 152;
@@ -6403,12 +6406,14 @@ function RecordTable({
     if (!empty) return null;
     return <Box className="km-admin-list-empty">{empty}</Box>;
   }
+  const forwarding = id === "chains";
+  const desktop = forwarding ? "@container (min-width: 1024px)" : "@media (min-width: 1024px)";
   return (
-    <>
+    <Box sx={forwarding ? { containerType: "inline-size" } : undefined}>
       <Box
         ref={id ? resize.wrapRef : undefined}
         className="admin-responsive-table-wrap overflow-x-hidden"
-        sx={{ display: { xs: "none", md: "block" } }}
+        sx={{ display: "none", [desktop]: { display: "block" } }}
       >
         <Table
           container={false}
@@ -6480,7 +6485,7 @@ function RecordTable({
           </TableBody>
         </Table>
       </Box>
-      <Box sx={{ display: { xs: "block", md: "none" } }}>
+      <Box sx={{ [desktop]: { display: "none" } }}>
         <AdminMobileCardStack>
           {rows.map((row, index) => {
             const skip = recordMobileSkipKeys(row);
@@ -6502,6 +6507,6 @@ function RecordTable({
           })}
         </AdminMobileCardStack>
       </Box>
-    </>
+    </Box>
   );
 }
