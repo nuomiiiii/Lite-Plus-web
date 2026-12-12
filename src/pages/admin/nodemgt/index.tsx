@@ -60,6 +60,7 @@ import {
   RefreshCw,
   Shuffle,
   Trash,
+  Restart,
   Users,
   XCircle,
 } from "@/components/admin/muiIcons";
@@ -3970,6 +3971,18 @@ export default function PlusAdminPage() {
     }
   };
 
+  const resetUserTraffic = async (row: any) => {
+    const name = str(row?.display_name || row?.username || row?.id);
+    if (!window.confirm(t("nodemgt.reset_traffic_confirm", { name }))) return;
+    try {
+      await call("admin:nodemgt.user.resetTraffic", { id: row.id });
+      toast.success(t("nodemgt.reset_traffic_done", { name }));
+      void load({ force: true, reload: true }).catch(() => undefined);
+    } catch (err) {
+      toast.error(localizeRemoteError(err instanceof Error ? err.message : "", t) || nodemgtErrorMessage(err, t));
+    }
+  };
+
   const renew = async (userId: string) => {
     try {
       const user = users.find((row) => row.id === userId);
@@ -4881,6 +4894,11 @@ export default function PlusAdminPage() {
                       <IconButton size="small" aria-label={t("nodemgt.renew")} title={t("nodemgt.renew")} onClick={() => void renew(row.id)}>
                         <RotateCw size={16} />
                       </IconButton>
+                      {String(row.kind || "").toLowerCase() === "relay" || String(row.username || "").startsWith("__relay__") ? null : (
+                        <IconButton size="small" aria-label={t("nodemgt.reset_traffic")} title={t("nodemgt.reset_traffic")} onClick={() => void resetUserTraffic(row)}>
+                          <Restart size={16} />
+                        </IconButton>
+                      )}
                       <IconButton size="small" aria-label={t("nodemgt.preview")} title={t("nodemgt.preview")} onClick={() => void previewSub(row.id)}>
                         <QrCode size={16} />
                       </IconButton>

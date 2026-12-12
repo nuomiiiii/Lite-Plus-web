@@ -1516,7 +1516,10 @@ function TrafficCalibrationButton({ node, initiallyOpen = false, onClose }: { no
   }, []);
 
   const prepareCalibration = async () => {
-    if (requestRef.current) return;
+    // React strict mode aborts the first request. A still-open request should
+    // not be started twice, but an aborted one has to be replaced or the dialog
+    // stays empty.
+    if (requestRef.current && !requestRef.current.signal.aborted) return;
     const controller = new AbortController();
     requestRef.current = controller;
     setLoading(true);
