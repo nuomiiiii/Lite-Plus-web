@@ -312,6 +312,7 @@ function nodeForm(row?: any): FormMap {
     id: nodeUUID,
     node_uuid: nodeUUID,
     dial_stack: normalizeDialStack(row?.dial_stack),
+    xray_doh: Array.isArray(row?.xray_doh) ? row.xray_doh.join("\n") : "",
   };
 }
 
@@ -943,6 +944,8 @@ function chainForm(row?: any): FormMap {
   return {
     id: str(row?.id),
     name: str(row?.name),
+    mode: row?.mode === "reverse" ? "reverse" : "forward",
+    home_node_uuid: str(row?.home_node_uuid),
     landing_inbound_ids: storedLandings.join(","),
     source_inbound_ids: sources.join(","),
     strategy,
@@ -990,6 +993,16 @@ function chainStrategyLabelKey(strategy?: string) {
 }
 
 function chainUpsertBody(form: FormMap, enabled?: boolean) {
+  if (form.mode === "reverse") {
+    return {
+      id: form.id || undefined,
+      name: form.name,
+      mode: "reverse",
+      home_node_uuid: form.home_node_uuid,
+      source_inbound_ids: csvIDs(form.source_inbound_ids),
+      enabled: enabled ?? form.enabled !== "false",
+    };
+  }
   return {
     id: form.id || undefined,
     name: form.name,
@@ -1061,6 +1074,7 @@ function inboundBusyOutsideChain(routes: any[], outbounds: any[]) {
 
 function chainOnNode(row: any, nodeUUIDs: string[]) {
   if (!nodeUUIDs.length) return true;
+  if (nodeUUIDs.includes(str(row?.home_node_uuid))) return true;
   const landings = Array.isArray(row?.landings) ? row.landings : [];
   const sources = Array.isArray(row?.sources) ? row.sources : [];
   return landings.some((item: any) => nodeUUIDs.includes(item?.landing_node_uuid)) || sources.some((item: any) => nodeUUIDs.includes(item?.source_node_uuid));
@@ -1907,6 +1921,66 @@ function ProxyAccountsEditor({
   );
 }
 
+function XrayDoHEditor({ value, onChange }: { value: string; onChange: (next: string) => void }) {
+  const { t } = useTranslation();
+  const rows = value.split("\n");
+  const setRows = (next: string[]) => onChange(next.join("\n"));
+  return (
+    <Stack spacing={1}>
+      <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
+        <Typography sx={{ fontSize: 13, fontWeight: 700 }}>{t("nodemgt.node_xray_doh")}</Typography>
+        <Button
+          size="small"
+          variant="text"
+          startIcon={<Plus size={16} />}
+          onClick={() => setRows([...rows, ""])}
+          sx={{ minHeight: 32, px: 1, fontSize: 13, fontWeight: 600, textTransform: "none" }}
+        >
+          {t("nodemgt.node_xray_doh_add")}
+        </Button>
+      </Box>
+      {rows.map((address, index) => (
+        <Box key={index} sx={{ display: "flex", alignItems: "center", gap: 1, minWidth: 0 }}>
+          <TextField
+            size="small"
+            fullWidth
+            hiddenLabel
+            value={address}
+            placeholder="https://223.5.5.5/dns-query"
+            slotProps={{
+              htmlInput: {
+                "aria-label": t("nodemgt.node_xray_doh_address", { number: index + 1 }),
+                inputMode: "url",
+                spellCheck: false,
+              },
+            }}
+            onChange={(event) => setRows(rows.map((item, row) => row === index ? event.target.value : item))}
+            onPaste={(event) => {
+              const pasted = event.clipboardData.getData("text").split(/\s+/).filter(Boolean);
+              if (pasted.length < 2) return;
+              event.preventDefault();
+              setRows([...rows.slice(0, index), ...pasted, ...rows.slice(index + 1)]);
+            }}
+            sx={sheetInputSx}
+          />
+          <IconButton
+            size="small"
+            color="error"
+            aria-label={t("nodemgt.node_xray_doh_remove", { number: index + 1 })}
+            onClick={() => setRows(rows.filter((_, row) => row !== index))}
+            disabled={rows.length === 1 && !address}
+          >
+            <Trash size={16} />
+          </IconButton>
+        </Box>
+      ))}
+      <Typography color="text.secondary" sx={{ fontSize: 12, lineHeight: 1.5 }}>
+        {t("nodemgt.node_xray_doh_help")}
+      </Typography>
+    </Stack>
+  );
+}
+
 function ExtraLinksEditor({
   value,
   onChange,
@@ -2269,6 +2343,7 @@ function userDeliveryCmd(row: any, inboundRows: any[], commands: any[]) {
 
 function chainNodeIDs(row: any) {
   const ids = new Set<string>();
+  if (row?.home_node_uuid) ids.add(str(row.home_node_uuid));
   for (const item of Array.isArray(row?.sources) ? row.sources : []) {
     const id = str(item?.source_node_uuid);
     if (id) ids.add(id);
@@ -2450,6 +2525,13 @@ interface ConnectivityProbeState {
   detail?: string;
 }
 
+interface ReverseProbeResult {
+  ok: boolean;
+  checked_at: string;
+  exit_ip?: string;
+  error?: string;
+}
+
 function connectivityErrorText(err: unknown, t: (key: string, opts?: any) => string): string {
   const raw = err instanceof Error ? err.message : str(err);
   const lower = raw.trim().toLowerCase();
@@ -2459,6 +2541,10 @@ function connectivityErrorText(err: unknown, t: (key: string, opts?: any) => str
   if (lower.includes("is disabled")) return t("nodemgt.connectivity_err_disabled");
   if (lower.includes("core is not running") || lower.includes("no proxy core is running")) return t("nodemgt.connectivity_err_core_stopped");
   if (lower.includes("too many concurrent")) return t("nodemgt.connectivity_err_busy");
+  if (lower.includes("reverse tunnel is disconnected")) return t("nodemgt.reverse_probe_disconnected");
+  if (lower.includes("reverse tunnel configuration is not applied")) return t("nodemgt.reverse_probe_not_applied");
+  if (lower.includes('unsupported control kind "testreverse"')) return t("nodemgt.reverse_probe_upgrade");
+  if (lower.includes("chain_reverse_probe_changed")) return t("nodemgt.reverse_probe_changed");
   return nodemgtErrorMessage(err, t);
 }
 
@@ -2496,6 +2582,36 @@ function ConnectivityChip({ state }: { state?: ConnectivityProbeState }) {
     <Badge color="red" title={detail || undefined}>
       {t("nodemgt.connectivity_failed")}
     </Badge>
+  );
+}
+
+function ReverseConnectivity({
+  enabled,
+  testing,
+  result,
+}: {
+  enabled: boolean;
+  testing?: boolean;
+  result?: ReverseProbeResult;
+}) {
+  const { t } = useTranslation();
+  if (!enabled) return <Badge color="gray">{t("nodemgt.reverse_probe_disabled")}</Badge>;
+  if (testing) return <Badge color="gray">{t("nodemgt.connectivity_testing")}</Badge>;
+  if (!result) return <Badge color="gray">{t("nodemgt.reverse_probe_pending")}</Badge>;
+  return (
+    <div className="flex min-w-0 flex-col items-start gap-1 whitespace-normal [overflow-wrap:anywhere]">
+      <Badge color={result.ok ? "green" : "red"} title={result.error ? connectivityErrorText(result.error, t) : undefined}>
+        {t(result.ok ? "nodemgt.reverse_probe_ok" : "nodemgt.connectivity_failed")}
+      </Badge>
+      {result.exit_ip && (
+        <Typography variant="body2" color="text.secondary">
+          {t("nodemgt.reverse_probe_exit", { ip: result.exit_ip })}
+        </Typography>
+      )}
+      <Typography component="time" dateTime={result.checked_at} variant="caption" color="text.secondary">
+        {t("nodemgt.reverse_probe_checked_at", { time: formatWhen(result.checked_at) })}
+      </Typography>
+    </div>
   );
 }
 
@@ -2937,10 +3053,14 @@ export default function PlusAdminPage() {
   const visibleChains = useMemo(
     () =>
       chains
-        .filter((row) => chainOnNode(row, nodeFilter) && matchSearch({ name: row.name, landing_names: (row.landing_names || []).join(" "), source_names: (row.source_names || []).join(" ") }, ["name", "landing_names", "source_names"]))
+        .filter((row) => chainOnNode(row, nodeFilter) && matchSearch({
+          name: row.name,
+          landing_names: row.mode === "reverse" ? nodeName(row.home_node_uuid) : (row.landing_names || []).join(" "),
+          source_names: (row.source_names || []).join(" "),
+        }, ["name", "landing_names", "source_names"]))
         .slice()
         .sort(byCreatedAt),
-    [chains, matchSearch, nodeFilter],
+    [chains, matchSearch, nodeFilter, nodeName],
   );
   const { diagPending, diagFailed } = useMemo(() => {
     const diagRows = Array.isArray(diag.commands) && diag.commands.length ? diag.commands : delivery;
@@ -2981,6 +3101,7 @@ export default function PlusAdminPage() {
           node_uuid: node.value,
           name: node.label,
           dial_stack: normalizeDialStack(nodeProfileByUuid.get(node.value)?.dial_stack),
+          xray_doh: nodeProfileByUuid.get(node.value)?.xray_doh,
           status,
           last_error: status === "failed" ? cmd?.last_error : undefined,
           updated_at: cmd?.updated_at || cmd?.created_at,
@@ -3471,6 +3592,14 @@ export default function PlusAdminPage() {
     setChainProbes((prev) => ({ ...prev, [id]: { testing: true } }));
     try {
       const res: any = await call("admin:nodemgt.chain.test", { id });
+      if (row.mode === "reverse" && res?.reverse_probe) {
+        const result: ReverseProbeResult = res.reverse_probe;
+        commitRows("chains", (rows) => rows.map((current) => (
+          current.id === id && current.updated_at === row.updated_at
+            ? { ...current, reverse_probe: result }
+            : current
+        )));
+      }
       const ok = Boolean(res?.ok);
       const latency = Number(res?.min_latency_ms || 0);
       const passedCount = Number(res?.passed_count || 0);
@@ -3670,7 +3799,11 @@ export default function PlusAdminPage() {
         const strategy = chainStrategyOf(form.strategy);
         const landingIDs = chainLandingIDs(form);
         const sourceIDs = csvIDs(form.source_inbound_ids);
-        if (!landingIDs.length) {
+        if (form.mode === "reverse" && (sourceIDs.length !== 1 || !form.home_node_uuid)) {
+          setError(t("nodemgt.chain_reverse_endpoints"));
+          return;
+        }
+        if (form.mode !== "reverse" && !landingIDs.length) {
           setError(t("nodemgt.chain_landing_required"));
           return;
         }
@@ -3704,6 +3837,7 @@ export default function PlusAdminPage() {
         saved = await call("admin:nodemgt.node.upsert", {
           node_uuid: form.node_uuid,
           dial_stack: normalizeDialStack(form.dial_stack),
+          xray_doh: (form.xray_doh || "").split(/\s+/).filter(Boolean),
         });
       }
       const row = upsertedRow(sheet.kind, saved);
@@ -4459,29 +4593,29 @@ export default function PlusAdminPage() {
               loading={loading}
               rows={listPager.pageItems}
               columns={[
-                { key: "name", label: t("nodemgt.col_name"), width: "16%", render: (row) => <CellEllipsis value={str(row.name)} /> },
+                { key: "name", label: t("nodemgt.col_name"), width: "10%", render: (row) => <CellEllipsis value={str(row.name)} /> },
                 {
                   key: "sources",
                   label: t("nodemgt.col_sources"),
-                  width: "18%",
+                  width: "10%",
                   render: (row) => <InboundOverflow names={row.source_names || []} />,
                 },
                 {
                   key: "landings",
                   label: t("nodemgt.col_landings"),
-                  width: "18%",
-                  render: (row) => <InboundOverflow names={row.landing_names || []} />,
+                  width: "10%",
+                  render: (row) => <InboundOverflow names={row.mode === "reverse" ? [nodeName(row.home_node_uuid)] : row.landing_names || []} />,
                 },
                 {
                   key: "strategy",
                   label: t("nodemgt.chain_strategy"),
-                  width: "10%",
-                  render: (row) => t(chainStrategyLabelKey(row.strategy)),
+                  width: "7.5%",
+                  render: (row) => t(row.mode === "reverse" ? "nodemgt.chain_reverse" : chainStrategyLabelKey(row.strategy)),
                 },
                 {
                   key: "backup",
                   label: t("nodemgt.chain_backup"),
-                  width: "10%",
+                  width: "7.5%",
                   render: (row) => {
                     if (chainStrategyOf(row.strategy) !== "failover") return "—";
                     if (row.backup_direct) return t("nodemgt.builtin_direct");
@@ -4491,18 +4625,39 @@ export default function PlusAdminPage() {
                 {
                   key: "fallback",
                   label: t("nodemgt.chain_fallback_col"),
-                  width: "10%",
+                  width: "7.5%",
                   render: (row) => (row.fallback_direct ? t("nodemgt.builtin_direct") : "—"),
                 },
-                { key: "delivery", label: t("nodemgt.col_delivery"), render: (row) => {
+                { key: "delivery", label: t("nodemgt.col_delivery"), width: "8%", render: (row) => {
+                  if (row.mode === "reverse") return (
+                    <div className="flex flex-wrap gap-1">
+                      {chainNodeIDs(row).map((id) => {
+                        const cmd = delivery.find((entry) => str(entry.node_uuid) === id);
+                        return (
+                          <span key={id} title={nodeName(id)}>
+                            <DeliveryChip
+                              status={deliveryStatusOf(deliveryCmdFresh(row, cmd) ? cmd : undefined)}
+                              error={deliveryCmdFresh(row, cmd) ? cmd?.last_error : undefined}
+                            />
+                          </span>
+                        );
+                      })}
+                    </div>
+                  );
                   const cmd = chainDeliveryCmd(row, delivery);
                   return <DeliveryChip status={inboundDeliveryOf(row, cmd)} error={inboundTouched(row, cmd) ? cmd?.last_error : undefined} />;
                 } },
-                { key: "connectivity", label: t("nodemgt.col_connectivity"), render: (row) => <ConnectivityChip state={chainProbes[row.id]} /> },
-                { key: "enabled", label: t("nodemgt.col_enabled"), render: (row) => <EnableSwitch checked={row.enabled !== false} onChange={(next) => void toggleRowEnabled("chain", row, next)} /> },
+                {
+                  key: "connectivity", label: t("nodemgt.col_connectivity"), width: "18%", minWidth: 176,
+                  render: (row) => row.mode === "reverse"
+                    ? <ReverseConnectivity enabled={row.enabled !== false} testing={chainProbes[row.id]?.testing} result={row.reverse_probe} />
+                    : <ConnectivityChip state={chainProbes[row.id]} />,
+                },
+                { key: "enabled", label: t("nodemgt.col_enabled"), width: "6.5%", render: (row) => <EnableSwitch checked={row.enabled !== false} onChange={(next) => void toggleRowEnabled("chain", row, next)} /> },
                 {
                   key: "actions",
                   label: t("nodemgt.col_actions"),
+                  width: "15%",
                   render: (row) => {
                     const probe = chainProbes[row.id];
                     return (
@@ -5914,6 +6069,45 @@ export default function PlusAdminPage() {
         {sheet?.kind === "chain" ? (
           <SheetPane>
             <Field label={t("nodemgt.col_name")} value={sheet.form.name} onChange={(value) => setForm({ name: value })} />
+            {!sheet.form.id ? (
+              <SelectField
+                label={t("nodemgt.chain_mode")}
+                value={sheet.form.mode}
+                onChange={(value) => setForm({
+                  mode: value, source_inbound_ids: "", landing_inbound_ids: "", home_node_uuid: "",
+                  strategy: "none", backup_id: "", fallback_direct: "false",
+                })}
+                options={[
+                  { value: "forward", label: t("nodemgt.chain_forward") },
+                  { value: "reverse", label: t("nodemgt.chain_reverse") },
+                ]}
+              />
+            ) : null}
+            {sheet.form.mode === "reverse" ? (
+              <>
+                <SelectField
+                  label={t("nodemgt.chain_sources")}
+                  value={sheet.form.source_inbound_ids}
+                  onChange={(value) => setForm({ source_inbound_ids: value, home_node_uuid: "" })}
+                  options={chainSourceOptions.filter((option) => {
+                    const inbound = inbounds.find((row) => row.id === option.value);
+                    return inbound?.core === "xray" && inbound.protocol === "vless" &&
+                      inbound.security === "reality" && ["tcp", "raw", ""].includes(str(inbound.transport));
+                  })}
+                  disabled={Boolean(sheet.form.id)}
+                  searchable
+                />
+                <SelectField
+                  label={t("nodemgt.chain_reverse_home")}
+                  value={sheet.form.home_node_uuid}
+                  onChange={(value) => setForm({ home_node_uuid: value })}
+                  options={nodeOptions.filter((item) => item.value !== inbounds.find((inbound) => inbound.id === sheet.form.source_inbound_ids)?.node_uuid)}
+                  helper={t("nodemgt.chain_reverse_help")}
+                  searchable
+                />
+              </>
+            ) : (
+            <>
             <MultiSelectField
               label={t("nodemgt.chain_sources")}
               value={csvIDs(sheet.form.source_inbound_ids)}
@@ -5977,6 +6171,8 @@ export default function PlusAdminPage() {
               onChange={(next) => setForm({ fallback_direct: next ? "true" : "false" })}
             />
             ) : null}
+            </>
+            )}
             <SheetSwitch
               title={t("nodemgt.col_enabled")}
               description={t("nodemgt.enabled_help")}
@@ -5993,6 +6189,10 @@ export default function PlusAdminPage() {
               onChange={(value) => setForm({ dial_stack: value })}
               options={DIAL_STACKS.map((value) => ({ value, label: t(`nodemgt.stack_${value}`) }))}
               helper={t("nodemgt.dial_stack_help")}
+            />
+            <XrayDoHEditor
+              value={sheet.form.xray_doh}
+              onChange={(value) => setForm({ xray_doh: value })}
             />
           </SheetPane>
         ) : null}
@@ -6145,6 +6345,7 @@ type RecordColumn = {
   key: string;
   label: string;
   width?: string;
+  minWidth?: number;
   fit?: boolean;
   render?: (row: any) => ReactNode;
 };
@@ -6186,6 +6387,7 @@ function columnClassName(column: RecordColumn) {
 }
 
 function columnMinWidth(column: RecordColumn) {
+  if (column.minWidth !== undefined) return column.minWidth;
   switch (column.key) {
     case "actions":
       return 152;
@@ -6271,12 +6473,14 @@ function RecordTable({
     if (!empty) return null;
     return <Box className="km-admin-list-empty">{empty}</Box>;
   }
+  const forwarding = id === "chains";
+  const desktop = forwarding ? "@container (min-width: 1024px)" : "@media (min-width: 1024px)";
   return (
-    <>
+    <Box sx={forwarding ? { containerType: "inline-size" } : undefined}>
       <Box
         ref={id ? resize.wrapRef : undefined}
         className="admin-responsive-table-wrap overflow-x-hidden"
-        sx={{ display: { xs: "none", md: "block" } }}
+        sx={{ display: "none", [desktop]: { display: "block" } }}
       >
         <Table
           container={false}
@@ -6348,7 +6552,7 @@ function RecordTable({
           </TableBody>
         </Table>
       </Box>
-      <Box sx={{ display: { xs: "block", md: "none" } }}>
+      <Box sx={{ [desktop]: { display: "none" } }}>
         <AdminMobileCardStack>
           {rows.map((row, index) => {
             const skip = recordMobileSkipKeys(row);
@@ -6370,6 +6574,6 @@ function RecordTable({
           })}
         </AdminMobileCardStack>
       </Box>
-    </>
+    </Box>
   );
 }
