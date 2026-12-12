@@ -4,6 +4,31 @@ export function deliveryStatusOf(row?: { status?: unknown } | null) {
   return raw || "not_started";
 }
 
+type DeliveryCommand = {
+  node_uuid: string;
+  kind: string;
+  created_at: string;
+  status: string;
+  last_error?: string;
+};
+
+type NodeDelivery = DeliveryCommand & { latest_config?: DeliveryCommand };
+
+// A later certificate or quota operation says nothing about the snapshot.
+// Older servers may have no config result left in the status list.
+export function reverseDeliveryCommand(latest: NodeDelivery | undefined, chainUpdatedAt: string) {
+  const config = latest?.kind === "applyConfig" ? latest : latest?.latest_config;
+  if (config?.kind !== "applyConfig" || config.node_uuid !== latest?.node_uuid) return undefined;
+  return Date.parse(config.created_at) >= Date.parse(chainUpdatedAt) ? config : undefined;
+}
+
+export function deliveryPending(row: NodeDelivery) {
+  return [row, row.latest_config].some((cmd) => {
+    const status = deliveryStatusOf(cmd);
+    return status === "saved" || status === "sent";
+  });
+}
+
 type ToastFn = { success: (text: string) => void; error: (text: string) => void };
 type Translate = (key: string) => string;
 type RPCCall = (method: string, params?: unknown) => Promise<any>;
