@@ -1,6 +1,13 @@
 import { Badge, Flex } from "@/components/admin/ui";
+import { useTheme } from "@mui/material/styles";
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { currencyForDisplay } from "@/lib/currency";
+import {
+  parseServerTags,
+  SERVER_TAG_TONE,
+  type ServerTagColor,
+} from "@/lib/tagColors";
 import { remainingExpiryDays } from "@/utils/billing";
 import { formatExpiryLocalDisplay } from "@/lib/expiryDateTime";
 
@@ -129,96 +136,49 @@ const PriceTags = ({
   );
 };
 
+const TagBadge = ({
+  color,
+  children,
+}: {
+  color: ServerTagColor;
+  children: ReactNode;
+}) => {
+  const dark = useTheme().palette.mode === "dark";
+  const tone = SERVER_TAG_TONE[color];
+  return (
+    <span
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        height: 24,
+        borderRadius: 6,
+        padding: "0 7px",
+        fontSize: 12,
+        fontWeight: 600,
+        lineHeight: "16px",
+        whiteSpace: "nowrap",
+        backgroundColor: dark ? tone.darkBg : tone.bg,
+        color: dark ? tone.darkFg : tone.fg,
+      }}
+    >
+      {children}
+    </span>
+  );
+};
+
 export const CustomTags = ({ tags }: { tags?: string }) => {
-  if (!tags || tags.trim() === "") {
+  const tagList = parseServerTags(tags);
+  if (tagList.length === 0) {
     return <></>;
   }
-  const tagList = tags.split(";").filter((tag) => tag.trim() !== "");
-  const colors: Array<
-    | "ruby"
-    | "gray"
-    | "gold"
-    | "bronze"
-    | "brown"
-    | "yellow"
-    | "amber"
-    | "orange"
-    | "tomato"
-    | "red"
-    | "crimson"
-    | "pink"
-    | "plum"
-    | "purple"
-    | "violet"
-    | "indigo"
-    | "blue"
-    | "cyan"
-    | "teal"
-    | "jade"
-    | "green"
-    | "grass"
-    | "lime"
-    | "mint"
-    | "sky"
-  > = [
-    "ruby",
-    "gray",
-    "gold",
-    "bronze",
-    "brown",
-    "yellow",
-    "amber",
-    "orange",
-    "tomato",
-    "red",
-    "crimson",
-    "pink",
-    "plum",
-    "purple",
-    "violet",
-    "indigo",
-    "blue",
-    "cyan",
-    "teal",
-    "jade",
-    "green",
-    "grass",
-    "lime",
-    "mint",
-    "sky",
-  ];
-
-  // 解析带颜色的标签
-  const parseTagWithColor = (tag: string) => {
-    const colorMatch = tag.match(/<(\w+)>$/);
-    if (colorMatch) {
-      const color = colorMatch[1].toLowerCase();
-      const text = tag.replace(/<\w+>$/, "");
-      const resolved = color === "iris" ? "blue" : color;
-      if (colors.includes(resolved as any)) {
-        return { text, color: resolved as (typeof colors)[number] };
-      }
-    }
-    return { text: tag, color: null };
-  };
 
   return (
     <>
-      {tagList.map((tag, index) => {
-        const { text, color } = parseTagWithColor(tag);
-        const badgeColor = color || colors[index % colors.length];
-
-        return (
-          <Badge
-            key={index}
-            color={badgeColor}
-            variant="soft"
-            className="text-sm"
-          >
-            <label className="text-xs">{text}</label>
-          </Badge>
-        );
-      })}
+      {tagList.map((tag, index) => (
+        <TagBadge key={index} color={tag.color}>
+          <label className="text-xs">{tag.text}</label>
+        </TagBadge>
+      ))}
     </>
   );
 };
