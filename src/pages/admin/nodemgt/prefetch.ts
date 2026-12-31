@@ -43,7 +43,7 @@ const NODEMGT_REQUESTS: NodemgtRequest[] = [
   { key: "nodes", method: "admin:nodemgt.node.list" },
   { key: "diag", method: "admin:nodemgt.diag.status" },
   { key: "settings", method: "admin:nodemgt.settings.get" },
-  { key: "delivery", method: "admin:nodemgt.control.status" },
+  { key: "delivery", method: "admin:nodemgt.control.status", params: { include_config: true } },
   { key: "templates", method: "admin:nodemgt.template.list" },
 ];
 

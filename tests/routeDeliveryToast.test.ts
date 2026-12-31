@@ -1,7 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { toastRouteAfterSync } from "../src/pages/admin/nodemgt/routeDeliveryToast.ts";
+import { deliveryPending, reverseDeliveryCommand, toastRouteAfterSync } from "../src/pages/admin/nodemgt/routeDeliveryToast.ts";
+
+test("reverse delivery keeps the snapshot result across other node operations", () => {
+  const updated = "2026-12-11T10:00:00Z";
+  const failed = {
+    node_uuid: "home", kind: "applyConfig", created_at: updated, status: "failed", last_error: "bad config",
+  };
+  const cert = { node_uuid: "home", kind: "needCSR", created_at: "2026-12-11T10:00:01Z", status: "applied" };
+  assert.equal(reverseDeliveryCommand(failed, updated), failed);
+  assert.equal(reverseDeliveryCommand({ ...cert, latest_config: failed }, updated), failed);
+  assert.equal(reverseDeliveryCommand(cert, updated), undefined);
+  assert.equal(reverseDeliveryCommand(failed, cert.created_at), undefined);
+  assert.equal(reverseDeliveryCommand({ ...cert, node_uuid: "entry", latest_config: failed }, updated), undefined);
+  assert.equal(deliveryPending({ ...cert, latest_config: { ...failed, status: "sent" } }), true);
+  assert.equal(deliveryPending({ ...cert, latest_config: failed }), false);
+});
 
 function harness() {
   const queries: Array<{ method: string; params?: unknown }> = [];

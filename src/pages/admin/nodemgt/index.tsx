@@ -95,7 +95,7 @@ import { confirmAdminPasskey } from "@/utils/webauthn";
 import { toast } from "sonner";
 import { AppDialogContent, Dialog, Flex } from "@/components/admin/ui";
 import { displayExpiryInput, inboundFirewallUnavailable, inboundNeedsFirewallGrant, moveAdjacentIDs, nodemgtErrorMessage, normalizeExpiryInput, outboundFieldsFromInbound, outboundPasswordFromInbound, outboundTagConflict, outboundTagFromInbound, randomInboundPort, randomRealityShortID, shareSNI, stripFirewallGrantFields, uuidForInbound } from "./inboundToOutbound";
-import { deliveryStatusOf, toastRouteAfterSync } from "./routeDeliveryToast";
+import { deliveryPending, deliveryStatusOf, reverseDeliveryCommand, toastRouteAfterSync } from "./routeDeliveryToast";
 import { parseShareLink } from "./shareLink";
 import {
   emptyNodemgtTemplates,
@@ -325,7 +325,9 @@ function upsertedRow(kind: SheetKind, raw: any) {
     return { ...raw, id: uuid, dial_stack: normalizeDialStack(raw?.dial_stack) };
   }
   if (!raw || typeof raw !== "object" || raw.ok === true || !str(raw.id)) return null;
-  return stripFirewallGrantFields(raw);
+  const row = stripFirewallGrantFields(raw);
+  // A cleared result is omitted by the server. Clear it in mergeById too.
+  return kind === "chain" && raw.mode === "reverse" ? { ...row, reverse_probe: raw.reverse_probe } : row;
 }
 
 const SNAPSHOT_LIST_KEY: Record<SheetKind, "inbounds" | "users" | "plans" | "certs" | "subs" | "outbounds" | "routes" | "chains" | "nodes"> = {
@@ -2919,20 +2921,13 @@ export default function PlusAdminPage() {
     if (next && next !== ipLog) setIpLog(next);
   }, [users, ipLog]);
 
-  const deliveryBusy = useMemo(
-    () =>
-      delivery.some((row) => {
-        const status = deliveryStatusOf(row);
-        return status === "saved" || status === "sent";
-      }),
-    [delivery],
-  );
+  const deliveryBusy = useMemo(() => delivery.some(deliveryPending), [delivery]);
   const certBusy = useMemo(() => certs.some((row) => row.status === "pending"), [certs]);
   const rootBusy = useMemo(() => rootCerts.some((row) => row.status === "pending"), [rootCerts]);
   useVisibleInterval(
     () => {
       void Promise.all([
-        call("admin:nodemgt.control.status", {}),
+        call("admin:nodemgt.control.status", { include_config: true }),
         certBusy ? call("admin:nodemgt.cert.list", {}) : Promise.resolve(null),
         rootBusy ? call("admin:nodemgt.root_cert.list", {}) : Promise.resolve(null),
       ])
@@ -3596,7 +3591,7 @@ export default function PlusAdminPage() {
       if (row.mode === "reverse" && res?.reverse_probe) {
         const result: ReverseProbeResult = res.reverse_probe;
         commitRows("chains", (rows) => rows.map((current) => (
-          current.id === id && current.updated_at === row.updated_at
+          current.id === id && current.updated_at === row.updated_at && current.revision === row.revision
             ? { ...current, reverse_probe: result }
             : current
         )));
@@ -3850,7 +3845,7 @@ export default function PlusAdminPage() {
       const syncsNode = sheet.kind === "inbound" || sheet.kind === "outbound" || sheet.kind === "route" || sheet.kind === "chain" || sheet.kind === "user" || sheet.kind === "cert" || sheet.kind === "node";
       closeSheet();
       const rows = await loadAfterChange();
-      if (syncsNode) {
+      if (syncsNode && !(sheet.kind === "chain" && saved?.mode === "reverse")) {
         await toastAfterSync(nodeUUID, rows, str(saved?.operation_id), str(saved?.delivery_status), str(saved?.last_error));
       } else {
         toast.success(t("nodemgt.saved"));
@@ -4645,12 +4640,12 @@ export default function PlusAdminPage() {
                   if (row.mode === "reverse") return (
                     <div className="flex flex-wrap gap-1">
                       {chainNodeIDs(row).map((id) => {
-                        const cmd = delivery.find((entry) => str(entry.node_uuid) === id);
+                        const cmd = reverseDeliveryCommand(deliveryByNode.get(id), row.updated_at);
                         return (
                           <span key={id} title={nodeName(id)}>
                             <DeliveryChip
-                              status={deliveryStatusOf(deliveryCmdFresh(row, cmd) ? cmd : undefined)}
-                              error={deliveryCmdFresh(row, cmd) ? cmd?.last_error : undefined}
+                              status={deliveryStatusOf(cmd)}
+                              error={cmd?.last_error}
                             />
                           </span>
                         );
