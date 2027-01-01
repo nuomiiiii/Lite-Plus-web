@@ -89,7 +89,7 @@ test("admin node table keeps persisted ordering and prioritizes identity and bil
   assert.match(pageSource, /groupFilters\.length === 0/);
   assert.match(pageSource, /!routeNode/);
   assert.doesNotMatch(pageSource, /routeAlert/);
-  assert.doesNotMatch(pageSource, /selectedNodes|handleSelectAll|handleSelectNode/);
+  assert.match(pageSource, /<AdminNodeBatchBar\b/);
 });
 
 test("admin node table uses the global page size and saves the complete cross-page order", () => {

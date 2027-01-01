@@ -3,6 +3,7 @@ import { useEffect } from "react";
 import { useAccount } from "@/contexts/AccountContext";
 import { clearAdminNodeLiveDataCache } from "@/hooks/use-admin-node-live-data";
 import { subscribeSessionTouch, useSessionActivity } from "@/hooks/useSessionActivity";
+import { clearAccountPasskeysSnapshot } from "@/lib/accountPasskeys";
 
 export default function SessionActivitySync() {
   const { account, refresh } = useAccount();
@@ -11,6 +12,7 @@ export default function SessionActivitySync() {
   useEffect(() => {
     if (account && !account.logged_in) {
       clearAdminNodeLiveDataCache();
+      clearAccountPasskeysSnapshot();
     }
   }, [account]);
 
@@ -18,6 +20,7 @@ export default function SessionActivitySync() {
     return subscribeSessionTouch((payload) => {
       if (payload.expired) {
         clearAdminNodeLiveDataCache();
+        clearAccountPasskeysSnapshot();
         void refresh();
       }
     });

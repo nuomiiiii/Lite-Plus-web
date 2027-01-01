@@ -788,7 +788,7 @@ function CloudflareTunnelPanel({ onReady }: { onReady: () => void }) {
             <Text size="2" color="gray">
               {t(
                 "settings.reverse_proxy.env_token_hint",
-                "Environment variable `KOMARI_CLOUDFLARED_TOKEN` is present. Lite-Plus will try to restore cloudflared automatically on restart."
+                "Environment variable `LITE_CLOUDFLARED_TOKEN` is present. Lite-Plus will try to restore cloudflared automatically on restart."
               )}
             </Text>
           ) : null}

@@ -1,4 +1,5 @@
 import { sameOriginApiPath, sameOriginFetchInit } from "./security.ts";
+import { passkeyUnavailableMessage } from "./webauthn.ts";
 
 export type Account = {
   logged_in: boolean;
@@ -165,9 +166,31 @@ export const loginTwoFactorRequiredMessage = "2FA code is required";
 const loginErrorKeys: Record<string, string> = {
   "Invalid credentials": "login.invalid_credentials",
   "invalid credentials": "login.invalid_credentials",
+  "Invalid 2FA code": "login.invalid_credentials",
   "Password login is disabled": "login.password_login_disabled",
   "2FA code is required": "login.two_factor_prompt",
   "Failed to verify login": "login.failed",
+  "Too many failed login attempts; please try again later": "login.busy",
+  "Too many failed 2FA attempts; please try again later": "login.busy",
+  "Too many failed 2FA attempts; please sign in again": "login.busy",
+  "Too many failed attempts; please try again later": "login.busy",
+  "2FA verification is already in progress": "login.busy",
+  "OAuth 2FA challenge expired or missing": "login.oauth_2fa_expired",
+  "OAuth account binding is no longer active": "login.oauth_2fa_expired",
+  "OAuth is not enabled": "login.failed",
+  "系统繁忙，请稍后重试": "login.busy",
+};
+
+const sensitive2FAErrorKeys: Record<string, string> = {
+  "2FA code is required": "login.two_factor_prompt",
+  "Invalid 2FA code": "account.tfa_code_wrong",
+  "Invalid credentials": "login.invalid_credentials",
+  "invalid credentials": "login.invalid_credentials",
+  "Too many failed 2FA attempts; please try again later": "login.busy",
+  "Too many failed attempts; please try again later": "login.busy",
+  "Too many failed login attempts; please try again later": "login.busy",
+  "Too many failed 2FA attempts; please sign in again": "login.busy",
+  "SSO confirmation expired": "account.passkey_confirm_failed",
   "系统繁忙，请稍后重试": "login.busy",
 };
 
@@ -175,26 +198,66 @@ export function passwordLoginRequiresTwoFactor(message?: string) {
   return message === loginTwoFactorRequiredMessage;
 }
 
-export function loginErrorI18nKey(message?: string) {
+export function loginErrorI18nKey(
+  message?: string,
+  fallbackKey = "login.failed",
+) {
   const text = message?.trim() ?? "";
-  if (!text) return "login.failed";
+  if (!text) return fallbackKey;
   const mapped = loginErrorKeys[text];
   if (mapped) return mapped;
-  if (/^Login failed \(\d+\)$/.test(text)) return "login.failed";
-  if (text.startsWith("Failed to create session")) return "login.failed";
+  if (/too many failed/i.test(text)) return "login.busy";
+  if (/^Login failed \(\d+\)$/.test(text)) return fallbackKey;
+  if (text.startsWith("Failed to create session")) return fallbackKey;
   if (text.startsWith("Invalid request body")) {
     return /username and password/i.test(text)
       ? "login.required"
-      : "login.failed";
+      : fallbackKey;
   }
-  return "login.failed";
+  return fallbackKey;
 }
 
 export function localizeLoginError(
   message: string | undefined,
   t: (key: string) => string,
+  fallbackKey = "login.failed",
 ) {
-  return t(loginErrorI18nKey(message));
+  return t(loginErrorI18nKey(message, fallbackKey));
+}
+
+export function localizeSensitive2FAError(
+  message: string | undefined,
+  t: (key: string) => string,
+  fallback = "",
+): string {
+  const text = message?.trim() ?? "";
+  if (!text || text.toLowerCase() === "failed") return fallback;
+  const mapped = sensitive2FAErrorKeys[text];
+  if (mapped) return t(mapped);
+  if (/too many failed/i.test(text)) return t("login.busy");
+  return text;
+}
+
+type PasskeyErrorTranslator = {
+  (key: string): string;
+  (key: string, defaultValue: string): string;
+};
+
+export function formatPasskeyCeremonyError(
+  reason: unknown,
+  t: PasskeyErrorTranslator,
+  fallback: string,
+): string | null {
+  const code = passkeyUnavailableMessage(reason, "");
+  if (code === "aborted") return null;
+  if (code) return t(`account.passkey_${code}`, fallback);
+  const raw =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === "string"
+        ? reason
+        : "";
+  return localizeSensitive2FAError(raw, t, fallback);
 }
 
 export async function submitPasswordLogin({

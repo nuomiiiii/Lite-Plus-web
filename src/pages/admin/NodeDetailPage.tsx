@@ -71,7 +71,13 @@ import { getRegionCode, getRegionDisplayName } from "@/utils/regionHelper";
 import { openRemoteTerminal } from "@/utils/remoteLaunch";
 import { useRemoteManagementGate } from "@/components/admin/RemoteManagementGate";
 import { nodeTrafficType, trafficUsed } from "@/utils/trafficAccounting";
-import { formatBytes, isNegativeByteInput, stringToBytes } from "@/utils/unitHelper";
+import {
+  autocompleteByteUnitInput,
+  formatBytes,
+  formatTrafficLimitBytes,
+  isNegativeByteInput,
+  parseTrafficLimitBytes,
+} from "@/utils/unitHelper";
 import { billingSaveFailedToast } from "@/utils/billingI18n";
 import { createRandomId } from "@/utils/randomId";
 import { LITE_BLUE, LITE_BLUE_SOFT_STRONG } from "@/theme/brand";
@@ -1181,7 +1187,7 @@ function TrafficResetCostDialog({
   useEffect(() => {
     if (!open) return;
     setAmount("");
-    setAllowance(formatBytes(node.traffic_reset_allowance ?? 0));
+    setAllowance(formatTrafficLimitBytes(node.traffic_reset_allowance ?? 0));
     setIdempotencyKey(createRandomId());
   }, [open, node.traffic_reset_allowance]);
 
@@ -1191,11 +1197,12 @@ function TrafficResetCostDialog({
       toast.error(t("admin.nodeEdit.trafficResetAllowanceNonNegative", "重置流量额度不能为负数"));
       return;
     }
-    const nextAllowance = stringToBytes(allowance);
-    if (nextAllowance < 0) {
-      toast.error(t("admin.nodeEdit.trafficResetAllowanceNonNegative", "重置流量额度不能为负数"));
+    const parsedAllowance = parseTrafficLimitBytes(allowance);
+    if (parsedAllowance === null) {
+      toast.error(t("admin.nodeTable.trafficCalibration.invalidValue"));
       return;
     }
+    const nextAllowance = parsedAllowance;
     setSaving(true);
     try {
       await billingRequest(`/api/admin/client/${node.uuid}/billing/traffic-reset`, {
@@ -1208,11 +1215,15 @@ function TrafficResetCostDialog({
         }),
       });
       if (nextAllowance !== (node.traffic_reset_allowance ?? 0)) {
-        await fetch(`/api/admin/client/${node.uuid}/edit`, {
+        const editRes = await fetch(`/api/admin/client/${node.uuid}/edit`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ traffic_reset_allowance: nextAllowance }),
         });
+        if (!editRes.ok) {
+          const body = await editRes.json().catch(() => ({}));
+          throw new Error(body?.message || `HTTP ${editRes.status}`);
+        }
       }
       toast.success(t("admin.nodeDetail.trafficResetSaved", "流量重置费用已计入账单"));
       onSaved();
@@ -1256,17 +1267,17 @@ function TrafficResetCostDialog({
             <AdminTextField.Root
               value={allowance}
               onChange={(event) => {
-                const next = event.target.value;
+                const next = autocompleteByteUnitInput(event.target.value, allowance);
                 if (isNegativeByteInput(next)) return;
                 setAllowance(next);
               }}
               onBlur={() => {
                 if (isNegativeByteInput(allowance)) {
-                  setAllowance(formatBytes(Math.max(0, node.traffic_reset_allowance ?? 0)));
+                  setAllowance(formatTrafficLimitBytes(Math.max(0, node.traffic_reset_allowance ?? 0)));
                   return;
                 }
-                const bytes = stringToBytes(allowance);
-                setAllowance(formatBytes(bytes < 0 ? Math.max(0, node.traffic_reset_allowance ?? 0) : bytes));
+                const bytes = parseTrafficLimitBytes(allowance);
+                setAllowance(formatTrafficLimitBytes(bytes === null ? Math.max(0, node.traffic_reset_allowance ?? 0) : bytes));
               }}
             />
             <p className="mt-1 text-xs text-muted-foreground">

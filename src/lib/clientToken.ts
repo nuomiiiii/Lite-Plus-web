@@ -1,3 +1,5 @@
+import { buildSensitive2FARequestInit } from "../utils/twoFactorInput.ts";
+
 export class ClientTokenRequestError extends Error {
   readonly status: number;
 
@@ -50,40 +52,19 @@ async function readSafeErrorMessage(response: Response): Promise<string> {
   return `HTTP ${response.status}`;
 }
 
-function twoFactorHeaders(twoFactorCode?: string): HeadersInit {
-  const headers: Record<string, string> = {};
-  const code = twoFactorCode?.trim();
-  if (code) {
-    headers["X-2FA-Code"] = code;
-  }
-  return headers;
-}
-
-function passkeyBody(options: ClientTokenAuth, extra: Record<string, unknown> = {}) {
-  if (!options.ceremony_id || options.credential == null) return extra;
-  return {
-    ...extra,
-    ceremony_id: options.ceremony_id,
-    credential: options.credential,
-  };
-}
-
 export async function fetchClientToken(
   uuid: string,
   options: ClientTokenAuth = {},
 ): Promise<string> {
-  const usingPasskey = Boolean(options.ceremony_id && options.credential);
+  const req = buildSensitive2FARequestInit(options, { includeCodeInBody: false });
   const response = await fetch(
     `/api/admin/client/${encodeURIComponent(uuid)}/token`,
     {
-      method: usingPasskey ? "POST" : "GET",
+      method: req.usingPasskey ? "POST" : "GET",
       cache: "no-store",
       signal: options.signal,
-      headers: {
-        ...(usingPasskey ? { "Content-Type": "application/json" } : {}),
-        ...twoFactorHeaders(options.twoFactorCode),
-      },
-      body: usingPasskey ? JSON.stringify(passkeyBody(options)) : undefined,
+      headers: req.headers,
+      body: req.usingPasskey ? req.body : undefined,
     },
   );
   if (!response.ok) {
@@ -104,15 +85,16 @@ export async function rotateClientToken(
   uuid: string,
   options: ClientTokenAuth = {},
 ): Promise<void> {
+  const req = buildSensitive2FARequestInit(options, {
+    extraBody: { uuid },
+    includeCodeInBody: false,
+  });
   const response = await fetch("/api/admin/client/token/rotate", {
     method: "POST",
     cache: "no-store",
     signal: options.signal,
-    headers: {
-      "Content-Type": "application/json",
-      ...twoFactorHeaders(options.twoFactorCode),
-    },
-    body: JSON.stringify(passkeyBody(options, { uuid })),
+    headers: req.headers,
+    body: req.body,
   });
   if (!response.ok) {
     throw new ClientTokenRequestError(

@@ -8,18 +8,49 @@ type DeliveryCommand = {
   node_uuid: string;
   kind: string;
   created_at: string;
+  updated_at?: string;
   status: string;
   last_error?: string;
 };
 
 type NodeDelivery = DeliveryCommand & { latest_config?: DeliveryCommand };
 
+// Prefer the node's latest applyConfig command so certificate or quota actions
+// (or superseded stale commands) do not mask config delivery status on tables.
+export function configDeliveryCommand(latest: NodeDelivery | undefined): DeliveryCommand | undefined {
+  if (!latest) return undefined;
+  if (latest.kind === "applyConfig" && deliveryStatusOf(latest) !== "superseded") return latest;
+  if (
+    latest.latest_config?.kind === "applyConfig" &&
+    latest.latest_config.node_uuid === latest.node_uuid &&
+    deliveryStatusOf(latest.latest_config) !== "superseded"
+  ) {
+    return latest.latest_config;
+  }
+  if (!latest.kind && deliveryStatusOf(latest) !== "superseded") return latest;
+  return undefined;
+}
+
 // A later certificate or quota operation says nothing about the snapshot.
 // Older servers may have no config result left in the status list.
-export function reverseDeliveryCommand(latest: NodeDelivery | undefined, chainUpdatedAt: string) {
-  const config = latest?.kind === "applyConfig" ? latest : latest?.latest_config;
+export function reverseDeliveryCommand(
+  latest: NodeDelivery | undefined,
+  chainUpdatedAt: string,
+  sourceUpdatedAt?: string,
+) {
+  const config = configDeliveryCommand(latest);
   if (config?.kind !== "applyConfig" || config.node_uuid !== latest?.node_uuid) return undefined;
-  return Date.parse(config.created_at) >= Date.parse(chainUpdatedAt) ? config : undefined;
+  const cmdAt = Date.parse(config.created_at);
+  if (!Number.isFinite(cmdAt)) return undefined;
+  const chainAt = Date.parse(chainUpdatedAt);
+  const srcAt = sourceUpdatedAt ? Date.parse(sourceUpdatedAt) : Number.NaN;
+  const neededAt = Number.isFinite(chainAt) && Number.isFinite(srcAt)
+    ? Math.max(chainAt, srcAt)
+    : Number.isFinite(chainAt)
+      ? chainAt
+      : srcAt;
+  if (!Number.isFinite(neededAt)) return config;
+  return cmdAt >= neededAt ? config : undefined;
 }
 
 export function deliveryPending(row: NodeDelivery) {
@@ -100,7 +131,8 @@ export async function toastRouteAfterSync(input: {
     toast.success(t("nodemgt.saved"));
     return;
   }
-  const row = rows.find((item) => item.node_uuid === nodeUUID);
+  const rawRow = rows.find((item) => item.node_uuid === nodeUUID);
+  const row = configDeliveryCommand(rawRow);
   const status = deliveryStatusOf(row);
   if (status === "failed") {
     toast.error(errorMessage(row?.last_error, t) || t("nodemgt.delivery_failed"));

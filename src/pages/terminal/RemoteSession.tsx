@@ -41,7 +41,9 @@ import {
 } from "@/components/admin/muiIcons";
 import { toast } from "sonner";
 import type { Record as LiveRecord } from "@/types/LiveData";
+import { writeClipboardText } from "@/utils/clipboard";
 import { formatBytes } from "@/utils/unitHelper";
+import { hasControlChar } from "./fileManagerPath";
 import {
   createRemoteSessionLease,
   localizeRemoteError,
@@ -60,6 +62,7 @@ import { attachRemoteTerminalHighlight } from "./remoteTerminalHighlight";
 import Flag from "@/components/Flag";
 import { usageMetricCardSx } from "@/pages/admin/nodeDetailCardStyles";
 import { displayRemoteAddress } from "@/utils/remoteNodePicker";
+import { createRandomId } from "@/utils/randomId";
 import { terminalCutControlByte, terminalKeyAction } from "@/utils/terminalCtrl";
 import { REMOTE_COMPACT_QUERY, UNREPORTED_ADDRESS, remoteConfirmDialogProps } from "./remoteChrome";
 import { useTranslation } from "react-i18next";
@@ -88,8 +91,10 @@ type Props = {
   online: boolean;
   active: boolean;
   compact: boolean;
-  createSession: (uuid: string, signal?: AbortSignal) => Promise<{ session_id: string; browser_ticket: string }>;
+  startDir?: string;
+  createSession: (uuid: string, signal?: AbortSignal, startDir?: string) => Promise<{ session_id: string; browser_ticket: string }>;
   onDuplicate: () => void;
+  onOpenTerminalInDir?: (dir: string) => void;
   onConnectionChange?: (tabId: string, state: ConnectionState) => void;
 };
 
@@ -141,28 +146,6 @@ function cpuCoreCount(cores: unknown) {
   return Math.max(1, Math.round(value));
 }
 
-async function writeClipboardText(text: string) {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return;
-    } catch {
-      // Fall through for HTTP origins and browsers that deny the async API.
-    }
-  }
-
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.style.position = "fixed";
-  textarea.style.opacity = "0";
-  textarea.style.pointerEvents = "none";
-  document.body.appendChild(textarea);
-  textarea.select();
-  const copied = document.execCommand("copy");
-  textarea.remove();
-  if (!copied) throw new Error("clipboard unavailable");
-}
-
 function stateLabel(state: ConnectionState, t: (key: string) => string) {
   switch (state) {
     case "connected": return t("terminal.session.connected");
@@ -191,9 +174,85 @@ function isEditableElement(element: Element | null) {
     Boolean(element?.closest('[role="dialog"]'));
 }
 
-export default function RemoteSession({ tabId, node, live, online, active, compact, createSession, onDuplicate, onConnectionChange }: Props) {
+function quoteDroppedRemotePath(
+  path: string,
+  shellFamily = "",
+): { quoted: string; allowAutoCd: boolean; isWindows: boolean } | null {
+  if (!path || path.length > 4096 || hasControlChar(path)) return null;
+  // Reject UNC / device paths so Windows terminals cannot be steered to remote SMB shares.
+  if (
+    path.startsWith("\\\\") ||
+    path.startsWith("//") ||
+    path.startsWith("/\\") ||
+    path.startsWith("\\/")
+  ) {
+    return null;
+  }
+  const isWindows = /^[a-zA-Z]:[\\/]/.test(path);
+  const family = shellFamily.toLowerCase();
+  if (isWindows) {
+    if (/^[a-zA-Z0-9_./:\\@+-]+$/.test(path)) {
+      return { quoted: path, allowAutoCd: true, isWindows: true };
+    }
+    if (/^[a-zA-Z0-9_./:\\@+ -]+$/.test(path)) {
+      return { quoted: `"${path}"`, allowAutoCd: true, isWindows: true };
+    }
+    // PowerShell single quotes are verbatim (no $(...) or backtick expansion),
+    // but PowerShell's lexer also treats Unicode smart quotes U+2018..U+201F as
+    // string delimiters, so reject them outright and double ASCII single quotes.
+    if (family === "powershell") {
+      if (/[\u2018-\u201F]/.test(path)) {
+        return null;
+      }
+      return { quoted: `'${path.replace(/'/g, "''")}'`, allowAutoCd: false, isWindows: true };
+    }
+    // cmd.exe or legacy agents without shell_family: refuse paths containing shell expansion
+    // or quote-breakout metacharacters (including Unicode smart quotes) rather than pasting
+    // a double-quoted command injection vector.
+    if (/["%!`$&|<>^;()\u2018-\u201F]/.test(path)) {
+      return null;
+    }
+    return { quoted: `"${path}"`, allowAutoCd: false, isWindows: true };
+  }
+  // Only allow Shift+drag auto-cd for strictly safe ASCII paths so alternative shells
+  // (fish, csh/tcsh) cannot be tricked by single-quote backslash escaping.
+  if (/^[a-zA-Z0-9_./:@+-]+$/.test(path)) {
+    return { quoted: path, allowAutoCd: true, isWindows: false };
+  }
+  if (family === "powershell") {
+    if (/[\u2018-\u201F]/.test(path)) {
+      return null;
+    }
+    return { quoted: `'${path.replace(/'/g, "''")}'`, allowAutoCd: false, isWindows: false };
+  }
+  if (family === "fish") {
+    return {
+      quoted: `'${path.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`,
+      allowAutoCd: false,
+      isWindows: false,
+    };
+  }
+  if (family === "posix") {
+    return { quoted: `'${path.replace(/'/g, "'\\''")}'`, allowAutoCd: false, isWindows: false };
+  }
+  // csh/tcsh or legacy agents with unknown shell_family: refuse quote/escape/history metacharacters.
+  if (/['\\!`$\u2018-\u201F]/.test(path)) {
+    return null;
+  }
+  return { quoted: `'${path}'`, allowAutoCd: false, isWindows: false };
+}
+
+function createDragSessionToken(tabId: string): string {
+  return `${tabId}:${createRandomId()}`;
+}
+
+export default function RemoteSession({ tabId, node, live, online, active, compact, startDir, createSession, onDuplicate, onOpenTerminalInDir, onConnectionChange }: Props) {
   const { t } = useTranslation();
   const { settings, loading: settingsLoading, error: settingsError } = useXtermjsSettings();
+  const dragTokenRef = useRef<string>("");
+  if (!dragTokenRef.current) {
+    dragTokenRef.current = createDragSessionToken(tabId);
+  }
   const terminalHost = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
   const fitAddon = useRef<FitAddon | null>(null);
@@ -216,6 +275,7 @@ export default function RemoteSession({ tabId, node, live, online, active, compa
   const [manualPasteText, setManualPasteText] = useState("");
   const [mobileCommand, setMobileCommand] = useState("");
   const remoteReadyRef = useRef(false);
+  const shellFamilyRef = useRef("");
   const dragging = useRef(false);
   const fitTimer = useRef(0);
 
@@ -340,10 +400,22 @@ export default function RemoteSession({ tabId, node, live, online, active, compa
     const detachHighlight = attachRemoteTerminalHighlight(instance);
     fitAddon.current = fit;
     terminalHost.current.style.setProperty("--xterm-padding", `${terminalPadding()}px`);
+    terminalHost.current.setAttribute("writingsuggestions", "false");
     const helper = terminalHost.current.querySelector<HTMLTextAreaElement>("textarea.xterm-helper-textarea");
     if (helper) {
       helper.tabIndex = -1;
       helper.setAttribute("aria-hidden", "true");
+      helper.setAttribute("autocomplete", "off");
+      helper.setAttribute("aria-autocomplete", "none");
+      helper.setAttribute("writingsuggestions", "false");
+      helper.setAttribute("data-ms-editor", "false");
+      helper.setAttribute("data-gramm", "false");
+      helper.setAttribute("data-gramm_editor", "false");
+      helper.setAttribute("data-enable-grammarly", "false");
+      helper.setAttribute("data-1p-ignore", "true");
+      helper.setAttribute("data-lpignore", "true");
+      helper.setAttribute("data-bwignore", "true");
+      helper.setAttribute("data-form-type", "other");
     }
 
     const updateTerminalDensity = () => {
@@ -588,7 +660,7 @@ export default function RemoteSession({ tabId, node, live, online, active, compa
         if (node.remote_control_enabled === false) {
           throw new Error(t("terminal.session.errors.agent_disabled"));
         }
-        const payload = await createSession(node.uuid, abortController.signal);
+        const payload = await createSession(node.uuid, abortController.signal, startDir);
         sessionLease = createRemoteSessionLease(payload.session_id);
         if (disposed) {
           sessionLease.release();
@@ -635,6 +707,7 @@ export default function RemoteSession({ tabId, node, live, online, active, compa
               clearAgentWaitTimeout();
               setConnectionState("connected");
               remoteReadyRef.current = true;
+              shellFamilyRef.current = typeof message.shell_family === "string" ? message.shell_family : "";
               setRemoteReady(true);
               setRemoteTerminalInputEnabled(terminal.current, true);
               fileManager.current?.initialize(message.roots || [], message.home || message.roots?.[0], message.separator || "/", message.file_transfer || 1);
@@ -700,7 +773,7 @@ export default function RemoteSession({ tabId, node, live, online, active, compa
       sessionLease?.release();
       if (socket.current === ws) socket.current = null;
     };
-  }, [createSession, node.remote_control_enabled, node.remote_protocol, node.uuid, reconnectKey, resizeTerminal, t, terminalReady]);
+  }, [createSession, node.remote_control_enabled, node.remote_protocol, node.uuid, reconnectKey, resizeTerminal, startDir, t, terminalReady]);
 
   useEffect(() => {
     if (!active) return;
@@ -908,6 +981,36 @@ export default function RemoteSession({ tabId, node, live, online, active, compa
               ref={terminalHost}
               className="terminal-page terminal-xterm-host"
               style={{ flex: 1, minHeight: 0 }}
+              onDragOver={(event) => {
+                if (!remoteReady) return;
+                if (event.dataTransfer.types.includes("application/x-lite-remote-entry")) {
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = "copy";
+                }
+              }}
+              onDrop={(event) => {
+                const raw = event.dataTransfer.getData("application/x-lite-remote-entry");
+                if (!raw || !remoteReady) return;
+                event.preventDefault();
+                try {
+                  const parsed = JSON.parse(raw) as { path?: string; directory?: boolean; token?: string };
+                  if (!parsed?.path || parsed.token !== dragTokenRef.current) return;
+                  const result = quoteDroppedRemotePath(parsed.path, shellFamilyRef.current);
+                  if (!result) {
+                    toast.error(t("terminal.session.drop_unsafe_path", "路径包含当前终端无法安全转义的特殊字符，已阻止粘贴。"));
+                    return;
+                  }
+                  if (event.shiftKey && parsed.directory && result.allowAutoCd) {
+                    const cdPrefix = result.isWindows ? "cd" : "cd --";
+                    sendTerminalText(`${cdPrefix} ${result.quoted}\r`);
+                  } else {
+                    sendTerminalText(`${result.quoted} `);
+                  }
+                  terminal.current?.focus();
+                } catch {
+                  // Ignore malformed drop data
+                }
+              }}
             />
             {compact ? (
               <div className="remote-terminal-tools">
@@ -1012,7 +1115,14 @@ export default function RemoteSession({ tabId, node, live, online, active, compa
               ) : null}
             </Box>
             <Box sx={{ display: sidePanel === "files" ? "block" : "none", minHeight: 0, flex: 1, height: "100%" }}>
-              <FileManager ref={fileManager} send={send} sendBinary={sendBinary} connected={remoteReady} />
+              <FileManager
+                ref={fileManager}
+                send={send}
+                sendBinary={sendBinary}
+                connected={remoteReady}
+                dragToken={dragTokenRef.current}
+                onOpenTerminalInDir={onOpenTerminalInDir}
+              />
             </Box>
             <Box sx={{ display: sidePanel === "commands" ? "block" : "none", minHeight: 0, flex: 1, height: "100%" }}>
               <div className="remote-command-panel"><CommandClipboardPanel className="h-full w-full" /></div>

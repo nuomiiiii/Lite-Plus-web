@@ -16,8 +16,9 @@ import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import PhotoCameraOutlined from "@mui/icons-material/PhotoCameraOutlined";
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
 import { useTranslation } from "react-i18next";
+import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 
 import AdminPageTitle from "@/components/admin/AdminPageTitle";
@@ -62,6 +63,7 @@ import { useAccount } from "@/contexts/AccountContext";
 import { useAdminTabParam } from "@/hooks/useAdminTabParam";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { updateSettingsWithToast, useSettings } from "@/lib/api";
+import { createRandomSecret } from "@/utils/randomId";
 import {
   getAccountPasskeySnapshot,
   isWindowsHelloPasskey,
@@ -87,17 +89,25 @@ import {
   passwordTooWeak,
   passwordsMismatch,
 } from "@/utils/passwordRules";
+import { writeClipboardText } from "@/utils/clipboard";
 import {
   DEFAULT_SESSION_TTL_SECONDS,
   sessionTtlInputToSeconds,
   splitSessionTtl,
   type SessionTtlUnit,
 } from "@/utils/sessionTtl";
+import { formatPasskeyCeremonyError, localizeSensitive2FAError } from "@/utils/adminAuth";
 import { ssoExternalId, ssoProviderKey, ssoProviderLabel } from "@/utils/ssoIdentity";
+import {
+  buildSensitive2FARequestInit,
+  sanitizeTwoFactorInput,
+  TWO_FACTOR_CODE_MAX_LENGTH,
+  TWO_FACTOR_OR_RECOVERY_INPUT_PROPS,
+} from "@/utils/twoFactorInput";
 import { UserAgentHelper } from "@/utils/UserAgentHelper";
 import {
   confirmAdminPasskey,
-  passkeyUnavailableMessage,
+  isIpHost,
   serializeCredential,
   toPasskeyCreateOptions,
 } from "@/utils/webauthn";
@@ -145,17 +155,45 @@ export default function AccountSecuritySettings() {
   const { account, loading, refresh } = useAccount();
   const { settings, refetch } = useSettings();
   const isMobile = useIsMobile();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [urlPanel, setUrlPanel] = useAdminTabParam(ACCOUNT_PANELS, "account");
   const [panel, setPanel] = useState<AccountPanel>(urlPanel);
   const [nestFrom, setNestFrom] = useState<AccountPanel | null>(null);
+  const internalUrlPanelRef = useRef<AccountPanel | null>(null);
   const usernameButtonRef = useRef<HTMLButtonElement>(null);
   const [sessionCount, setSessionCount] = useState(0);
   const [passkeyCount, setPasskeyCount] = useState<number | null>(
     () => getAccountPasskeySnapshot()?.length ?? null,
   );
 
+  const clearQueryParams = useCallback(
+    (...keys: string[]) => {
+      setSearchParams(
+        (current) => {
+          if (!keys.some((key) => current.has(key))) return current;
+          const next = new URLSearchParams(current);
+          for (const key of keys) next.delete(key);
+          return next;
+        },
+        { replace: true, preventScrollReset: true },
+      );
+    },
+    [setSearchParams],
+  );
+
   useEffect(() => {
     setPanel(urlPanel);
+    if (internalUrlPanelRef.current === urlPanel) {
+      internalUrlPanelRef.current = null;
+      if (urlPanel === "account") {
+        setNestFrom(null);
+      } else {
+        setNestFrom((current) => (current === urlPanel ? null : current));
+      }
+      return;
+    }
+    internalUrlPanelRef.current = null;
+    setNestFrom(null);
   }, [urlPanel]);
 
   useEffect(() => {
@@ -185,6 +223,7 @@ export default function AccountSecuritySettings() {
     }
     setPanel(next);
     if (!isMobile || next === "account") {
+      if (urlPanel !== next) internalUrlPanelRef.current = next;
       setUrlPanel(next);
     }
   };
@@ -194,22 +233,26 @@ export default function AccountSecuritySettings() {
       setNestFrom(null);
       setPanel(back);
       if (!isMobile || back === "account") {
+        if (urlPanel !== back) internalUrlPanelRef.current = back;
         setUrlPanel(back);
       }
       return;
     }
     setPanel("account");
-    if (urlPanel !== "account") setUrlPanel("account");
+    if (urlPanel !== "account") {
+      internalUrlPanelRef.current = "account";
+      setUrlPanel("account");
+    }
   };
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const oauthError = params.get("oauth_error") || "";
-    if (oauthError.startsWith("passkey_") || params.get("passkey_confirm")) {
+    const oauthError = searchParams.get("oauth_error") || "";
+    if (oauthError.startsWith("passkey_") || searchParams.get("passkey_confirm")) {
       openPanel("passkeys");
       return;
     }
     if (oauthError) openPanel("github");
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only auto-open panel on OAuth redirect mount
   }, []);
 
   if (loading && !account) {
@@ -487,6 +530,8 @@ export default function AccountSecuritySettings() {
         passwordDisabled={Boolean(settings.disable_password_login)}
         oauthEnabled={Boolean(settings.o_auth_enabled)}
         passkeyCount={passkeyCount ?? 0}
+        searchParams={searchParams}
+        clearQueryParams={clearQueryParams}
       />
       <PasskeysPanel
         open={panel === "passkeys"}
@@ -496,6 +541,8 @@ export default function AccountSecuritySettings() {
         onCount={setPasskeyCount}
         passwordDisabled={Boolean(settings.disable_password_login)}
         oauthEnabled={Boolean(settings.o_auth_enabled)}
+        searchParams={searchParams}
+        clearQueryParams={clearQueryParams}
       />
       <TwoFactorPanel
         open={panel === "security"}
@@ -649,8 +696,22 @@ function PasswordPanel({
   const [saving, setSaving] = useState(false);
   const [done, setDone] = useState(false);
   const [fieldKey, setFieldKey] = useState(0);
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const savingRef = useRef(false);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const discardDraft = () => {
+    requestSeqRef.current += 1;
+    savingRef.current = false;
     setPassword("");
     setRepeat("");
     setTwoFa("");
@@ -667,6 +728,7 @@ function PasswordPanel({
   }, [open]);
 
   const close = () => {
+    if (saving || savingRef.current) return;
     discardDraft();
     onClose();
   };
@@ -675,6 +737,7 @@ function PasswordPanel({
     <SettingsSheetDialog
       open={open}
       hideBackdrop={hideBackdrop}
+      disableClose={saving}
       onClose={close}
       title={done ? t("account.password_updated", "密码已更新") : t("account.change_password_title")}
       actions={
@@ -685,7 +748,9 @@ function PasswordPanel({
         ) : (
           <SettingsSheetActions
             onCancel={close}
+            cancelDisabled={saving}
             onConfirm={async () => {
+              if (saving || savingRef.current) return;
               if (!password || !repeat) {
                 setError(t("account.password_empty_error"));
                 return;
@@ -706,24 +771,50 @@ function PasswordPanel({
                 setError(t("account.otp_empty_error"));
                 return;
               }
+              const seq = ++requestSeqRef.current;
+              savingRef.current = true;
               setSaving(true);
+              setError("");
               try {
+                const req = buildSensitive2FARequestInit(
+                  account?.["2fa_enabled"] ? { code: twoFa } : undefined,
+                  { extraBody: { uuid: account?.uuid, password } },
+                );
                 const response = await fetch("/api/admin/update/user", {
                   method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    uuid: account?.uuid,
-                    password,
-                    "2fa_code": twoFa,
-                  }),
+                  credentials: "same-origin",
+                  headers: req.headers,
+                  body: req.body,
                 });
-                const data = await response.json();
-                if (!response.ok) throw new Error(data.message || "Failed to update password");
+                const data = await response.json().catch(() => ({} as { message?: string }));
+                if (!mountedRef.current || !openRef.current || seq !== requestSeqRef.current) return;
+                if (!response.ok) {
+                  setError(
+                    localizeSensitive2FAError(
+                      data.message,
+                      t,
+                      t("common.error"),
+                    ),
+                  );
+                  return;
+                }
                 setDone(true);
               } catch (reason) {
-                setError(reason instanceof Error ? reason.message : String(reason));
+                if (!mountedRef.current || !openRef.current || seq !== requestSeqRef.current) return;
+                setError(
+                  localizeSensitive2FAError(
+                    reason instanceof Error ? reason.message : "",
+                    t,
+                    t("common.error"),
+                  ),
+                );
               } finally {
-                setSaving(false);
+                if (seq === requestSeqRef.current) {
+                  savingRef.current = false;
+                  if (mountedRef.current && openRef.current) {
+                    setSaving(false);
+                  }
+                }
               }
             }}
             confirmLabel={t("account.change_password_button")}
@@ -807,9 +898,10 @@ function PasswordPanel({
               name="one-time-code"
               autoComplete="one-time-code"
               label={t("account.2fa_otp_input_prompt")}
+              placeholder={t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码")}
               value={twoFa}
-              slotProps={{ htmlInput: otpFieldHtmlInput }}
-              onChange={(event) => setTwoFa(event.target.value.replace(/\D/g, "").slice(0, 6))}
+              slotProps={{ htmlInput: TWO_FACTOR_OR_RECOVERY_INPUT_PROPS }}
+              onChange={(event) => setTwoFa(sanitizeTwoFactorInput(event.target.value))}
               sx={settingsFieldSx}
             />
           ) : null}
@@ -1252,38 +1344,208 @@ function GithubPanel({
   passwordDisabled,
   oauthEnabled,
   passkeyCount,
+  searchParams,
+  clearQueryParams,
 }: {
   open: boolean;
   hideBackdrop?: boolean;
   onClose: () => void;
-  account: { sso_id?: string; username?: string; has_password?: boolean } | null;
+  account: { sso_id?: string; username?: string; has_password?: boolean; "2fa_enabled"?: boolean } | null;
   refresh: () => Promise<void>;
   oauthProvider: string;
   passwordDisabled: boolean;
   oauthEnabled: boolean;
   passkeyCount: number;
+  searchParams: URLSearchParams;
+  clearQueryParams: (...keys: string[]) => void;
 }) {
   const { t } = useTranslation();
-  const params = new URLSearchParams(window.location.search);
-  const oauthError = params.get("oauth_error");
   const bound = Boolean(account?.sso_id);
   const providerKey = ssoProviderKey(account?.sso_id, oauthProvider);
   const provider = ssoProviderLabel(providerKey);
   const uniqueId = ssoExternalId(account?.sso_id);
+  const [bindError, setBindError] = useState(false);
   const [confirmUnbind, setConfirmUnbind] = useState(false);
+  const [unbindCode, setUnbindCode] = useState("");
+  const [unbindError, setUnbindError] = useState("");
+  const [unbinding, setUnbinding] = useState(false);
+  const [requireUnbind2FA, setRequireUnbind2FA] = useState(false);
   const [keepOneOpen, setKeepOneOpen] = useState(false);
+  const unbindAbortRef = useRef<AbortController | null>(null);
+  const unbindingRef = useRef(false);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const mountedRef = useRef(true);
   const providerIcon = providerKey === "github" ? <Github size={21} /> : <Globe size={21} />;
   const providerHeroIcon = providerKey === "github" ? <Github size={30} /> : <Globe size={30} />;
+  const needsUnbind2FA = Boolean(account?.["2fa_enabled"]) || requireUnbind2FA;
+
+  const abortUnbindCeremony = () => {
+    unbindAbortRef.current?.abort();
+    unbindAbortRef.current = null;
+  };
+
+  const resetUnbindState = () => {
+    setConfirmUnbind(false);
+    setUnbindCode("");
+    setUnbindError("");
+    setUnbinding(false);
+    unbindingRef.current = false;
+    setRequireUnbind2FA(false);
+  };
 
   useEffect(() => {
-    if (!open) setConfirmUnbind(false);
-  }, [open]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortUnbindCeremony();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      abortUnbindCeremony();
+      setBindError(false);
+      resetUnbindState();
+      return;
+    }
+    const rawOAuthError = searchParams.get("oauth_error") || "";
+    if (rawOAuthError && !rawOAuthError.startsWith("passkey_")) {
+      setBindError(true);
+      clearQueryParams("oauth_error");
+    }
+  }, [open, searchParams, clearQueryParams]);
+
+  const hasRemainingMethodsAfterUnbind = () =>
+    remainingSignInMethods({
+      passwordDisabled,
+      hasPassword: account?.has_password !== false,
+      oauthEnabled,
+      ssoBound: false,
+      passkeyCount,
+    }) > 0;
+
+  const performUnbind = async (auth?: { code?: string; ceremony_id?: string; credential?: unknown }) => {
+    try {
+      const req = buildSensitive2FARequestInit({
+        code: auth?.code ?? unbindCode,
+        ceremony_id: auth?.ceremony_id,
+        credential: auth?.credential,
+      });
+      const response = await fetch("/api/admin/oauth2/unbind", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: req.headers,
+        body: req.body,
+      });
+      if (response.status === 409) {
+        if (mountedRef.current) setKeepOneOpen(true);
+        return;
+      }
+      const respBody = await response.json().catch(() => ({} as { message?: string; error?: string }));
+      if (response.ok) {
+        toast.success(t("account_settings.unbind_sso_success", { provider }));
+        await refresh();
+        if (mountedRef.current) {
+          resetUnbindState();
+          if (openRef.current) onClose();
+        }
+        return;
+      }
+      if (!mountedRef.current) return;
+      const message = String(respBody.message || respBody.error || "");
+      if (response.status === 401 || response.status === 429) {
+        if (/2fa code is required/i.test(message)) {
+          setRequireUnbind2FA(true);
+        }
+        setUnbindError(
+          localizeSensitive2FAError(
+            message,
+            t,
+            t("account.tfa_code_wrong", "验证码不正确，请输入验证器中的最新验证码。"),
+          ),
+        );
+        return;
+      }
+      setUnbindError(
+        localizeSensitive2FAError(
+          message,
+          t,
+          t("account_settings.unbind_sso_failed", { provider, error: "" }),
+        ),
+      );
+    } catch (reason) {
+      if (!mountedRef.current) return;
+      setUnbindError(
+        localizeSensitive2FAError(
+          reason instanceof Error ? reason.message : "",
+          t,
+          t("account_settings.unbind_sso_failed", { provider, error: "" }),
+        ),
+      );
+    }
+  };
+
+  const submitUnbind = async (auth?: { code?: string; ceremony_id?: string; credential?: unknown }) => {
+    if (unbinding || unbindingRef.current) return;
+    if (!hasRemainingMethodsAfterUnbind()) {
+      setKeepOneOpen(true);
+      return;
+    }
+    unbindingRef.current = true;
+    setUnbinding(true);
+    setUnbindError("");
+    try {
+      await performUnbind(auth);
+    } finally {
+      unbindingRef.current = false;
+      if (mountedRef.current) setUnbinding(false);
+    }
+  };
+
+  const confirmUnbindWithPasskey = async () => {
+    if (unbinding || unbindingRef.current) return;
+    if (!hasRemainingMethodsAfterUnbind()) {
+      setKeepOneOpen(true);
+      return;
+    }
+    unbindingRef.current = true;
+    setUnbinding(true);
+    setUnbindError("");
+    try {
+      abortUnbindCeremony();
+      const controller = new AbortController();
+      unbindAbortRef.current = controller;
+      const assertion = await confirmAdminPasskey(controller.signal);
+      if (!mountedRef.current || !openRef.current) return;
+      await performUnbind(assertion);
+    } catch (reason) {
+      if (!mountedRef.current || !openRef.current) return;
+      const formatted = formatPasskeyCeremonyError(
+        reason,
+        t,
+        t("login.passkey_failed", "通行密钥验证失败"),
+      );
+      if (formatted) setUnbindError(formatted);
+    } finally {
+      unbindAbortRef.current = null;
+      unbindingRef.current = false;
+      if (mountedRef.current) setUnbinding(false);
+    }
+  };
+
+  const handleClose = () => {
+    if (unbinding) return;
+    abortUnbindCeremony();
+    onClose();
+  };
 
   return (
     <SettingsSheetDialog
       open={open}
       hideBackdrop={hideBackdrop}
-      onClose={onClose}
+      disableClose={unbinding}
+      onClose={handleClose}
       title={
         confirmUnbind
           ? t("account.unbind_sso_title", "解除 {{provider}} 绑定", { provider })
@@ -1292,51 +1554,48 @@ function GithubPanel({
       actions={
         confirmUnbind ? (
           <SettingsSheetActions
-            onCancel={() => setConfirmUnbind(false)}
-            onConfirm={async () => {
-              const remaining = remainingSignInMethods({
-                passwordDisabled,
-                hasPassword: account?.has_password !== false,
-                oauthEnabled,
-                ssoBound: false,
-                passkeyCount,
-              });
-              if (remaining === 0) {
-                setKeepOneOpen(true);
-                return;
-              }
-              const response = await fetch("/api/admin/oauth2/unbind", { method: "POST" });
-              if (response.status === 409) {
-                setKeepOneOpen(true);
-                return;
-              }
-              if (response.ok) {
-                toast.success(t("account_settings.unbind_sso_success", { provider }));
-                await refresh();
-                setConfirmUnbind(false);
-                onClose();
-              } else {
-                toast.error(t("account_settings.unbind_sso_failed", { provider, error: "" }));
-              }
-            }}
+            onCancel={resetUnbindState}
+            cancelDisabled={unbinding}
+            onConfirm={() => void submitUnbind()}
             confirmLabel={t("account.confirm_unbind", "确认解绑")}
             confirmColor="error"
+            confirmDisabled={unbinding || (needsUnbind2FA && !unbindCode.trim())}
+            left={
+              needsUnbind2FA && passkeyCount > 0 ? (
+                <SettingsTextButton
+                  disabled={unbinding}
+                  onClick={() => void confirmUnbindWithPasskey()}
+                >
+                  {t("login.passkey", "使用通行密钥")}
+                </SettingsTextButton>
+              ) : undefined
+            }
           />
         ) : bound ? (
           <SettingsSheetActions
-            onConfirm={onClose}
+            onConfirm={handleClose}
             confirmLabel={t("common.done", "完成")}
             left={
-              <SettingsTextButton danger onClick={() => setConfirmUnbind(true)}>
+              <SettingsTextButton
+                danger
+                onClick={() => {
+                  if (!hasRemainingMethodsAfterUnbind()) {
+                    setKeepOneOpen(true);
+                    return;
+                  }
+                  setUnbindCode("");
+                  setUnbindError("");
+                  setConfirmUnbind(true);
+                }}
+              >
                 {t("account_settings.unbind_sso", { provider })}
               </SettingsTextButton>
             }
           />
         ) : (
           <SettingsSheetActions
-            onCancel={onClose}
+            onCancel={handleClose}
             onConfirm={() => {
-              sessionStorage.setItem("lite-account-return", "github");
               window.location.href = "/api/admin/oauth2/bind";
             }}
             confirmLabel={t("account.bind_sso_go", "前往 {{provider}} 绑定", { provider })}
@@ -1344,7 +1603,7 @@ function GithubPanel({
         )
       }
     >
-      {oauthError ? (
+      {bindError ? (
         <SettingsAlert severity="error">
           {t("account.sso_bind_failed", "{{provider}} 绑定未完成，请重试。原有账户资料保持不变。", {
             provider,
@@ -1366,6 +1625,39 @@ function GithubPanel({
               [t("account.linked_id", "关联 ID"), uniqueId || "—"],
             ]}
           />
+          {needsUnbind2FA ? (
+            <Stack spacing={1.5}>
+              <Typography sx={{ fontSize: 12, color: "text.secondary", lineHeight: 1.7 }}>
+                {t(
+                  "account.unbind_sso_2fa_hint",
+                  "解除绑定属于敏感操作，请输入双重验证码或一次性恢复码（或使用通行密钥）确认。",
+                )}
+              </Typography>
+              {unbindError ? <SettingsAlert severity="error">{unbindError}</SettingsAlert> : null}
+              <TextField
+                autoFocus
+                size="small"
+                fullWidth
+                name="one-time-code"
+                autoComplete="one-time-code"
+                label={t("login.two_factor")}
+                placeholder={t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码")}
+                value={unbindCode}
+                disabled={unbinding}
+                onChange={(event) => setUnbindCode(sanitizeTwoFactorInput(event.target.value))}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && unbindCode.trim() && !unbinding) {
+                    event.preventDefault();
+                    void submitUnbind();
+                  }
+                }}
+                slotProps={{ htmlInput: TWO_FACTOR_OR_RECOVERY_INPUT_PROPS }}
+                sx={settingsFieldSx}
+              />
+            </Stack>
+          ) : unbindError ? (
+            <SettingsAlert severity="error">{unbindError}</SettingsAlert>
+          ) : null}
         </>
       ) : bound ? (
         <>
@@ -1432,20 +1724,71 @@ function TwoFactorPanel({
   const [qr, setQr] = useState("");
   const [code, setCode] = useState("");
   const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [started, setStarted] = useState(false);
   const [disabling, setDisabling] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
+  const [recoveryRemaining, setRecoveryRemaining] = useState<number | null>(null);
+  const [issuedRecoveryCodes, setIssuedRecoveryCodes] = useState<string[]>([]);
+  const [recoveryCopied, setRecoveryCopied] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (qr) URL.revokeObjectURL(qr);
+    };
+  }, [qr]);
 
   useEffect(() => {
     if (!open) {
       setStarted(false);
       setDisabling(false);
+      setRegenerating(false);
+      setSubmitting(false);
       setCode("");
       setError("");
       setQr("");
       setLoading(false);
+      setIssuedRecoveryCodes([]);
+      setRecoveryCopied(false);
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open || !enabled) {
+      setRecoveryRemaining(null);
+      return;
+    }
+    fetch("/api/admin/2fa/recovery-codes")
+      .then((res) => res.json())
+      .then((payload) => {
+        if (typeof payload?.data?.remaining === "number") {
+          setRecoveryRemaining(payload.data.remaining);
+        }
+      })
+      .catch(() => {});
+  }, [open, enabled]);
+
+  const copyRecoveryCodes = async () => {
+    if (issuedRecoveryCodes.length === 0) return;
+    try {
+      await writeClipboardText(issuedRecoveryCodes.join("\n"));
+      setRecoveryCopied(true);
+    } catch {
+      toast.error(t("copy_failed", "复制失败"));
+    }
+  };
+
+  const downloadRecoveryCodes = () => {
+    if (issuedRecoveryCodes.length === 0) return;
+    const blob = new Blob([issuedRecoveryCodes.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "lite-2fa-recovery-codes.txt";
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   const loadQr = async () => {
     setLoading(true);
@@ -1466,81 +1809,231 @@ function TwoFactorPanel({
   return (
     <SettingsSheetDialog
       open={open}
-      onClose={onClose}
+      onClose={() => {
+        if (issuedRecoveryCodes.length > 0 || submitting) return;
+        onClose();
+      }}
+      disableClose={issuedRecoveryCodes.length > 0 || submitting}
       title={
-        disabling
-          ? t("account.disable_2fa_title", "关闭双重身份验证")
-          : started
-            ? t("account.enable_2fa")
-            : t("account.security_verification", "安全验证")
+        issuedRecoveryCodes.length > 0
+          ? t("account.recovery_codes_title", "保存一次性恢复码")
+          : disabling
+            ? t("account.disable_2fa_title", "关闭双重身份验证")
+            : regenerating
+              ? t("account.regenerate_recovery_codes_title", "重新生成恢复码")
+              : started
+                ? t("account.enable_2fa")
+                : t("account.security_verification", "安全验证")
       }
       actions={
-        enabled && !disabling ? (
+        issuedRecoveryCodes.length > 0 ? (
+          <SettingsSheetActions
+            onConfirm={() => {
+              setIssuedRecoveryCodes([]);
+              onClose();
+            }}
+            confirmLabel={t("account.recovery_codes_saved", "我已妥善保存")}
+          />
+        ) : enabled && !disabling && !regenerating ? (
           <SettingsSheetActions
             onConfirm={onClose}
             confirmLabel={t("common.done", "完成")}
             left={
-              <SettingsTextButton danger onClick={() => setDisabling(true)}>
-                {t("account.disable_2fa_long", "关闭双重验证")}
-              </SettingsTextButton>
+              <Stack direction="row" spacing={1.5}>
+                <SettingsTextButton onClick={() => { setRegenerating(true); setCode(""); setError(""); }}>
+                  {t("account.regenerate_recovery_codes", "重新生成恢复码")}
+                </SettingsTextButton>
+                <SettingsTextButton danger onClick={() => { setDisabling(true); setCode(""); setError(""); }}>
+                  {t("account.disable_2fa_long", "关闭双重验证")}
+                </SettingsTextButton>
+              </Stack>
             }
+          />
+        ) : regenerating ? (
+          <SettingsSheetActions
+            onCancel={() => {
+              if (submitting) return;
+              setRegenerating(false);
+              setCode("");
+              setError("");
+            }}
+            onConfirm={async () => {
+              if (submitting) return;
+              setSubmitting(true);
+              setError("");
+              try {
+                const req = buildSensitive2FARequestInit({ code });
+                const response = await fetch("/api/admin/2fa/recovery-codes/regenerate", {
+                  method: "POST",
+                  credentials: "same-origin",
+                  headers: req.headers,
+                  body: req.body,
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) {
+                  setError(
+                    localizeSensitive2FAError(
+                      data.message,
+                      t,
+                      t("account.tfa_code_wrong", "验证码不正确，请输入验证器中的最新验证码。"),
+                    ),
+                  );
+                  return;
+                }
+                const nextCodes = Array.isArray(data?.data?.recovery_codes) ? data.data.recovery_codes : [];
+                setRecoveryRemaining(nextCodes.length);
+                setIssuedRecoveryCodes(nextCodes);
+                setRecoveryCopied(false);
+                setRegenerating(false);
+                setCode("");
+                setError("");
+              } catch {
+                setError(t("login.network_error", "网络异常，请稍后重试。"));
+              } finally {
+                setSubmitting(false);
+              }
+            }}
+            confirmLabel={t("account.verify_and_regenerate", "验证并重新生成")}
+            confirmDisabled={submitting || !code.trim()}
           />
         ) : disabling ? (
           <SettingsSheetActions
             onCancel={() => {
+              if (submitting) return;
               setDisabling(false);
               setCode("");
               setError("");
             }}
             onConfirm={async () => {
-              const response = await fetch("/api/admin/2fa/disable", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ "2fa_code": code }),
-              });
-              const data = await response.json();
-              if (!response.ok) {
-                setError(data.message || t("account.tfa_disable_failed", "验证码不正确，双重身份验证仍保持启用。"));
-                return;
+              if (submitting) return;
+              setSubmitting(true);
+              setError("");
+              try {
+                const req = buildSensitive2FARequestInit({ code });
+                const response = await fetch("/api/admin/2fa/disable", {
+                  method: "POST",
+                  credentials: "same-origin",
+                  headers: req.headers,
+                  body: req.body,
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) {
+                  setError(
+                    localizeSensitive2FAError(
+                      data.message,
+                      t,
+                      t("account.tfa_disable_failed", "验证码不正确，双重身份验证仍保持启用。"),
+                    ),
+                  );
+                  return;
+                }
+                await refresh();
+                setDisabling(false);
+                onClose();
+              } catch {
+                setError(t("login.network_error", "网络异常，请稍后重试。"));
+              } finally {
+                setSubmitting(false);
               }
-              await refresh();
-              setDisabling(false);
-              onClose();
             }}
             confirmLabel={t("account.verify_and_disable", "验证并关闭")}
             confirmColor="error"
+            confirmDisabled={submitting || !code.trim()}
           />
         ) : started ? (
           <SettingsSheetActions
-            onCancel={onClose}
-            onConfirm={async () => {
-              const response = await fetch("/api/admin/2fa/enable", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ code }),
-              });
-              const data = await response.json();
-              if (!response.ok) {
-                setError(data.message || t("account.tfa_code_wrong", "验证码不正确，请输入验证器中的最新验证码。"));
-                return;
-              }
-              await refresh();
+            onCancel={() => {
+              if (submitting) return;
               onClose();
             }}
+            onConfirm={async () => {
+              if (submitting) return;
+              setSubmitting(true);
+              setError("");
+              try {
+                const response = await fetch("/api/admin/2fa/enable", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ code: code.trim() }),
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) {
+                  setError(
+                    localizeSensitive2FAError(
+                      data.message,
+                      t,
+                      t("account.tfa_code_wrong", "验证码不正确，请输入验证器中的最新验证码。"),
+                    ),
+                  );
+                  return;
+                }
+                const nextCodes = Array.isArray(data?.data?.recovery_codes) ? data.data.recovery_codes : [];
+                if (nextCodes.length > 0) {
+                  setIssuedRecoveryCodes(nextCodes);
+                  setRecoveryRemaining(nextCodes.length);
+                  setRecoveryCopied(false);
+                  setStarted(false);
+                  setCode("");
+                  setError("");
+                  void refresh().catch(() => undefined);
+                  return;
+                }
+                await refresh();
+                onClose();
+              } catch {
+                setError(t("login.network_error", "网络异常，请稍后重试。"));
+              } finally {
+                setSubmitting(false);
+              }
+            }}
             confirmLabel={t("account.verify_and_enable", "验证并启用")}
-            confirmDisabled={loading || !code}
+            confirmDisabled={loading || submitting || !code.trim()}
           />
         ) : (
           <SettingsSheetActions
             onCancel={onClose}
             onConfirm={() => void loadQr()}
             confirmLabel={t("account.enable_2fa_short", "启用 2FA")}
+            confirmDisabled={loading}
           />
         )
       }
     >
       {error ? <SettingsAlert severity="error">{error}</SettingsAlert> : null}
-      {enabled && !disabling ? (
+      {issuedRecoveryCodes.length > 0 ? (
+        <>
+          <SettingsAlert severity="warning">
+            {t("account.recovery_codes_notice", "以下恢复码仅显示一次，每个恢复码只能使用一次。若身份验证器丢失，可使用恢复码登录或关闭 2FA。")}
+          </SettingsAlert>
+          <Box
+            sx={{
+              display: "grid",
+              gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+              gap: 1,
+              p: 1.5,
+              borderRadius: 1,
+              border: "1px solid",
+              borderColor: "divider",
+              bgcolor: "action.hover",
+              fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+              fontSize: 13,
+              textAlign: "center",
+            }}
+          >
+            {issuedRecoveryCodes.map((rc) => (
+              <Box key={rc} sx={{ py: 0.5 }}>{rc}</Box>
+            ))}
+          </Box>
+          <Stack direction="row" spacing={1}>
+            <Button size="small" variant="outlined" onClick={() => void copyRecoveryCodes()}>
+              {recoveryCopied ? t("copy_success", "已复制") : t("account.copy_recovery_codes", "复制全部")}
+            </Button>
+            <Button size="small" variant="outlined" onClick={downloadRecoveryCodes}>
+              {t("account.download_recovery_codes", "下载备份文件")}
+            </Button>
+          </Stack>
+        </>
+      ) : enabled && !disabling && !regenerating ? (
         <>
           <SettingsHero
             icon={<Shield size={30} />}
@@ -1552,11 +2045,35 @@ function TwoFactorPanel({
             rows={[
               [t("account.tfa_method", "验证方式"), t("account.tfa_authenticator", "身份验证器")],
               [t("account.tfa_code_label", "验证码"), t("account.tfa_code_digits", "6 位动态验证码")],
+              [
+                t("account.recovery_codes_label", "一次性恢复码"),
+                recoveryRemaining === null
+                  ? "—"
+                  : t("account.recovery_codes_remaining", "剩余 {{count}} 个", { count: recoveryRemaining }),
+              ],
             ]}
           />
           <Typography sx={{ fontSize: 12, lineHeight: 1.8, color: "text.secondary" }}>
             {t("account.tfa_replace_hint", "更换验证器时，先使用当前验证码关闭，再重新启用。")}
           </Typography>
+        </>
+      ) : regenerating ? (
+        <>
+          <SettingsAlert severity="warning">
+            {t("account.regenerate_recovery_codes_warning", "重新生成后，之前尚未使用的旧恢复码将立即失效。")}
+          </SettingsAlert>
+          <TextField
+            size="small"
+            fullWidth
+            autoComplete="one-time-code"
+            label={t("account.current_otp", "当前动态验证码")}
+            placeholder={t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码")}
+            helperText={t("account.current_otp_help", "请输入已绑定身份验证器中的当前验证码。")}
+            value={code}
+            onChange={(event) => setCode(sanitizeTwoFactorInput(event.target.value))}
+            slotProps={{ htmlInput: TWO_FACTOR_OR_RECOVERY_INPUT_PROPS }}
+            sx={settingsFieldSx}
+          />
         </>
       ) : disabling ? (
         <>
@@ -1566,12 +2083,13 @@ function TwoFactorPanel({
           <TextField
             size="small"
             fullWidth
+            autoComplete="one-time-code"
             label={t("account.current_otp", "当前动态验证码")}
-            placeholder={t("account.otp_placeholder", "6 位动态验证码")}
+            placeholder={t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码")}
             helperText={t("account.current_otp_help", "请输入已绑定身份验证器中的当前验证码。")}
             value={code}
-            slotProps={{ htmlInput: otpFieldHtmlInput }}
-            onChange={(event) => setCode(event.target.value)}
+            onChange={(event) => setCode(sanitizeTwoFactorInput(event.target.value))}
+            slotProps={{ htmlInput: TWO_FACTOR_OR_RECOVERY_INPUT_PROPS }}
             sx={settingsFieldSx}
           />
         </>
@@ -1767,10 +2285,7 @@ function ApiKeyPanel({
   };
 
   const generate = () => {
-    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let result = "lite-";
-    for (let i = 0; i < 32; i++) result += chars.charAt(Math.floor(Math.random() * chars.length));
-    setValue(result);
+    setValue(`lite-${createRandomSecret(32)}`);
   };
 
   const save = async () => {
@@ -1864,7 +2379,7 @@ function ApiKeyPanel({
                     <IconButton
                       onClick={async () => {
                         try {
-                          await navigator.clipboard.writeText(value);
+                          await writeClipboardText(value);
                           toast.success(t("copy"));
                         } catch {
                           toast.error(t("settings.site.copy_failed", "复制失败，请手动选择文本。"));
@@ -1906,10 +2421,6 @@ function ApiKeyPanel({
   );
 }
 
-function netIsIpHost(host: string) {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":");
-}
-
 function PasskeysPanel({
   open,
   hideBackdrop = false,
@@ -1918,6 +2429,8 @@ function PasskeysPanel({
   onCount,
   passwordDisabled,
   oauthEnabled,
+  searchParams,
+  clearQueryParams,
 }: {
   open: boolean;
   hideBackdrop?: boolean;
@@ -1926,6 +2439,8 @@ function PasskeysPanel({
   onCount?: (count: number) => void;
   passwordDisabled: boolean;
   oauthEnabled: boolean;
+  searchParams: URLSearchParams;
+  clearQueryParams: (...keys: string[]) => void;
 }) {
   const { t } = useTranslation();
   const isMobile = useIsMobile();
@@ -1938,32 +2453,55 @@ function PasskeysPanel({
   const [confirmKey, setConfirmKey] = useState(0);
   const [error, setError] = useState("");
   const [adding, setAdding] = useState(false);
-  const [step, setStep] = useState<"list" | "add" | "confirm">("list");
+  const [step, setStep] = useState<"list" | "add" | "confirm" | "delete">("list");
   const [confirmMode, setConfirmMode] = useState<"password" | "passkey" | "sso">("password");
+  const [ssoConfirmed, setSsoConfirmed] = useState(false);
+  const [requireConfirm2FA, setRequireConfirm2FA] = useState(false);
   const [renamingId, setRenamingId] = useState("");
   const [renameValue, setRenameValue] = useState("");
   const [deletingId, setDeletingId] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<AccountPasskeySummary | null>(null);
+  const [deleteCode, setDeleteCode] = useState("");
+  const [deleting, setDeleting] = useState(false);
   const [keepOneOpen, setKeepOneOpen] = useState(false);
   const [saveTarget, setSaveTarget] = useState<"" | "platform" | "password-manager">("");
   const ceremonyAbort = useRef<AbortController | null>(null);
+  const consumedConfirmRef = useRef(false);
+  const deletingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const loadSeqRef = useRef(0);
   const windowsHelloAvailable = UserAgentHelper.isWindows(
     typeof navigator !== "undefined" ? navigator.userAgent : "",
   );
-  const ipHost = Boolean(typeof window !== "undefined" && netIsIpHost(window.location.hostname));
+  const ipHost = Boolean(typeof window !== "undefined" && isIpHost(window.location.hostname));
   const hasPassword = account?.has_password !== false;
   const ssoOnly = Boolean(account?.sso_id) && account?.has_password === false;
   const provider = ssoProviderLabel(ssoProviderKey(account?.sso_id));
   const uniqueId = ssoExternalId(account?.sso_id);
+  const needsConfirm2FA = Boolean(account?.["2fa_enabled"]) || requireConfirm2FA;
 
-  const applyPasskeys = (next: AccountPasskeySummary[]) => {
-    const items = rememberAccountPasskeys(next);
-    setItems(items);
-    onCount?.(items.length);
+  const syncPasskeys = (list: AccountPasskeySummary[], count = list.length) => {
+    itemsRef.current = list;
+    setItems(list);
+    onCount?.(count);
+  };
+
+  const applyPasskeys = (next: AccountPasskeySummary[], count?: number) => {
+    loadSeqRef.current += 1;
+    const list = rememberAccountPasskeys(next);
+    syncPasskeys(list, count ?? list.length);
   };
 
   const load = async () => {
+    const seq = ++loadSeqRef.current;
     try {
-      applyPasskeys(await prefetchAccountPasskeys(true));
+      const latest = await prefetchAccountPasskeys(true);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      syncPasskeys(latest);
     } catch {
       return;
     }
@@ -1982,7 +2520,11 @@ function PasskeysPanel({
   };
 
   useEffect(() => {
-    void load();
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortCeremony();
+    };
   }, []);
 
   useEffect(() => {
@@ -1991,24 +2533,33 @@ function PasskeysPanel({
     setName("");
     setPassword("");
     setTwoFa("");
+    setSsoConfirmed(false);
+    setRequireConfirm2FA(false);
     setError("");
     setAdding(false);
     setStep("list");
     setRenamingId("");
     setRenameValue("");
     setDeletingId("");
+    setDeleteTarget(null);
+    setDeleteCode("");
+    setDeleting(false);
+    deletingRef.current = false;
     setSaveTarget("");
+    consumedConfirmRef.current = false;
   }, [open]);
 
   useEffect(() => {
     if (!open) return;
+    if (consumedConfirmRef.current) return;
     setError("");
     setStep("list");
     setSaveTarget("");
+    const cached = getAccountPasskeySnapshot();
+    if (cached) syncPasskeys(cached);
     void load();
-    const params = new URLSearchParams(window.location.search);
-    const oauthError = params.get("oauth_error") || "";
-    const confirmed = params.get("passkey_confirm") === "ok";
+    const oauthError = searchParams.get("oauth_error") || "";
+    const confirmed = searchParams.get("passkey_confirm") === "ok";
     const pending = sessionStorage.getItem("lite-passkey-pending-name") || "";
     const pendingPrefer = sessionStorage.getItem("lite-passkey-pending-prefer") || "";
     if (pending) setName(pending);
@@ -2018,20 +2569,26 @@ function PasskeysPanel({
       setSaveTarget("password-manager");
     }
     if (oauthError === "passkey_confirm_failed" || oauthError === "passkey_confirm_mismatch") {
+      consumedConfirmRef.current = true;
       setConfirmMode("sso");
       setStep("confirm");
       setError(t(`account.${oauthError}`));
-      params.delete("oauth_error");
-      window.history.replaceState({}, "", `${window.location.pathname}${params.size ? `?${params}` : ""}`);
+      clearQueryParams("oauth_error");
       return;
     }
     if (confirmed) {
+      consumedConfirmRef.current = true;
       sessionStorage.removeItem("lite-passkey-pending-name");
       sessionStorage.removeItem("lite-passkey-pending-prefer");
-      params.delete("passkey_confirm");
-      window.history.replaceState({}, "", `${window.location.pathname}${params.size ? `?${params}` : ""}`);
+      clearQueryParams("passkey_confirm");
       if (pending) {
         setName(pending);
+        if (account?.["2fa_enabled"]) {
+          setConfirmMode("sso");
+          setSsoConfirmed(true);
+          setStep("confirm");
+          return;
+        }
         void registerPasskey({
           name: pending,
           method: "sso",
@@ -2042,6 +2599,7 @@ function PasskeysPanel({
         });
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- consume redirect params once per open cycle
   }, [open]);
 
   const registerPasskey = async (opts?: {
@@ -2058,6 +2616,9 @@ function PasskeysPanel({
         : opts?.prefer || saveTarget || "platform";
     setAdding(true);
     setError("");
+    abortCeremony();
+    const controller = new AbortController();
+    ceremonyAbort.current = controller;
     try {
       if (!window.PublicKeyCredential) {
         throw new Error(t("account.passkey_unavailable", "当前环境不支持通行密钥。"));
@@ -2069,29 +2630,60 @@ function PasskeysPanel({
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           name: nextName,
           method,
           password: method === "password" ? password : undefined,
-          "2fa_code": method === "password" ? twoFa : undefined,
+          "2fa_code": method === "password" || method === "sso" ? twoFa : undefined,
           ceremony_id: opts?.assertion?.ceremony_id,
           credential: opts?.assertion?.credential,
           prefer,
         }),
       });
-      const optionsBody = await optionsRes.json();
-      if (!optionsRes.ok) throw new Error(optionsBody.message || "failed");
+      const optionsBody = await optionsRes.json().catch(
+        () =>
+          ({} as {
+            message?: string;
+            data?: { publicKey?: unknown; ceremony_id?: string };
+            publicKey?: unknown;
+            ceremony_id?: string;
+          }),
+      );
+      if (!mountedRef.current || !openRef.current) return;
+      if (!optionsRes.ok) {
+        const msg = String(optionsBody.message || "failed");
+        if (optionsRes.status === 401 && /2fa code is required/i.test(msg)) {
+          if (method === "sso") {
+            setName(nextName);
+            setConfirmMode("sso");
+            setSsoConfirmed(true);
+            setRequireConfirm2FA(true);
+            setStep("confirm");
+          } else if (method === "password") {
+            setConfirmMode("password");
+            setRequireConfirm2FA(true);
+            setStep("confirm");
+          }
+        } else if (method === "sso" && /sso confirmation expired/i.test(msg)) {
+          setSsoConfirmed(false);
+        }
+        throw new Error(msg);
+      }
+      if (method === "sso") {
+        // One-time passkey_confirm_ok grant is consumed on /register/options.
+        setSsoConfirmed(false);
+      }
+      setRequireConfirm2FA(false);
       const publicKey = toPasskeyCreateOptions(
         optionsBody.data?.publicKey || optionsBody.publicKey,
         prefer,
       );
-      abortCeremony();
-      const controller = new AbortController();
-      ceremonyAbort.current = controller;
       const credential = (await navigator.credentials.create({
         publicKey,
         signal: controller.signal,
       })) as PublicKeyCredential;
+      if (!mountedRef.current || !openRef.current) return;
       const verifyRes = await fetch("/api/admin/account/passkeys/register/verify", {
         method: "POST",
         credentials: "same-origin",
@@ -2101,83 +2693,221 @@ function PasskeysPanel({
           credential: serializeCredential(credential),
         }),
       });
-      const verifyBody = await verifyRes.json();
-      if (!verifyRes.ok) throw new Error(verifyBody.message || "failed");
+      const verifyBody = await verifyRes.json().catch(
+        () => ({} as { message?: string; data?: unknown }),
+      );
+      if (!mountedRef.current) return;
+      if (!verifyRes.ok) {
+        if (!openRef.current) return;
+        throw new Error(verifyBody.message || "failed");
+      }
       const created = (verifyBody.data ?? verifyBody) as {
         id?: string;
         name?: string;
         created_at?: string;
         aaguid?: string;
       };
+      const current = itemsRef.current;
+      const id = String(created?.id || "");
+      const next = id
+        ? current.some((row) => row.id === id)
+          ? current
+          : [
+              ...current,
+              {
+                id,
+                name: created.name || nextName,
+                created_at: created.created_at,
+                aaguid: created.aaguid,
+              },
+            ]
+        : current;
+      const count = id ? next.length : current.length + 1;
+      applyPasskeys(id ? next : current, count);
+      if (!openRef.current) return;
       setName("");
       setPassword("");
       setTwoFa("");
+      setSsoConfirmed(false);
       setStep("list");
-      setItems((current) => {
-        const id = String(created?.id || "");
-        const next = id
-          ? current.some((row) => row.id === id)
-            ? current
-            : [
-                ...current,
-                {
-                  id,
-                  name: created.name || nextName,
-                  created_at: created.created_at,
-                  aaguid: created.aaguid,
-                },
-              ]
-          : current;
-        const count = id ? next.length : current.length + 1;
-        rememberAccountPasskeys(id ? next : current);
-        onCount?.(count);
-        return id ? next : current;
-      });
       await load();
     } catch (reason) {
-      const code = passkeyUnavailableMessage(reason, "failed");
-      if (code === "aborted") return;
-      setError(
-        t(`account.passkey_${code}`, reason instanceof Error ? reason.message : String(reason)),
-      );
+      if (!mountedRef.current || !openRef.current) return;
+      const formatted = formatPasskeyCeremonyError(reason, t, t("account.passkey_failed"));
+      if (formatted) setError(formatted);
     } finally {
-      setAdding(false);
+      if (ceremonyAbort.current === controller) {
+        ceremonyAbort.current = null;
+      }
+      if (mountedRef.current) setAdding(false);
     }
   };
 
   const confirmAndRegister = async () => {
     if (confirmMode === "sso") {
+      if (ssoConfirmed) {
+        await registerPasskey({ method: "sso" });
+        return;
+      }
       sessionStorage.setItem("lite-passkey-pending-name", name.trim());
       sessionStorage.setItem("lite-passkey-pending-prefer", saveTarget || "platform");
       window.location.assign("/api/admin/oauth2/confirm-passkey");
       return;
     }
     if (confirmMode === "passkey") {
+      setAdding(true);
+      setError("");
+      abortCeremony();
+      const controller = new AbortController();
+      ceremonyAbort.current = controller;
+      let assertion: { ceremony_id: string; credential: unknown };
       try {
-        setAdding(true);
-        setError("");
-        abortCeremony();
-        const controller = new AbortController();
-        ceremonyAbort.current = controller;
-        const assertion = await confirmAdminPasskey(controller.signal);
-        await registerPasskey({ method: "passkey", assertion });
+        assertion = await confirmAdminPasskey(controller.signal);
       } catch (reason) {
-        const code = passkeyUnavailableMessage(reason, "failed");
-        if (code === "aborted") {
-          setAdding(false);
-          return;
+        if (mountedRef.current && openRef.current) {
+          const formatted = formatPasskeyCeremonyError(reason, t, t("account.passkey_failed"));
+          if (formatted) setError(formatted);
         }
-        setError(
-          t(`account.passkey_${code}`, reason instanceof Error ? reason.message : String(reason)),
-        );
-        setAdding(false);
+        if (mountedRef.current) setAdding(false);
+        return;
+      } finally {
+        if (ceremonyAbort.current === controller) {
+          ceremonyAbort.current = null;
+        }
       }
+      if (!mountedRef.current || !openRef.current) {
+        if (mountedRef.current) setAdding(false);
+        return;
+      }
+      await registerPasskey({ method: "passkey", assertion });
       return;
     }
     await registerPasskey({ method: "password" });
   };
 
+  const hasRemainingMethodsAfterDelete = () =>
+    remainingSignInMethods({
+      passwordDisabled,
+      hasPassword: account?.has_password !== false,
+      oauthEnabled,
+      ssoBound: Boolean(account?.sso_id),
+      passkeyCount: items.length - 1,
+    }) > 0;
+
+  const showLastMethodBlocked = () => {
+    setKeepOneOpen(true);
+    setDeletingId("");
+    setDeleteTarget(null);
+    setStep("list");
+  };
+
+  const performDeletePasskey = async (
+    item: AccountPasskeySummary,
+    auth?: { code?: string; ceremony_id?: string; credential?: unknown },
+  ) => {
+    try {
+      const req = buildSensitive2FARequestInit({
+        code: auth?.code ?? deleteCode,
+        ceremony_id: auth?.ceremony_id,
+        credential: auth?.credential,
+      });
+      const response = await fetch(`/api/admin/account/passkeys/${item.id}`, {
+        method: "DELETE",
+        credentials: "same-origin",
+        headers: req.headers,
+        body: req.body,
+      });
+      const respBody = await response.json().catch(() => ({} as { message?: string }));
+      if (!mountedRef.current) return;
+      if (response.status === 409) {
+        if (openRef.current) showLastMethodBlocked();
+        return;
+      }
+      if (!response.ok) {
+        if (!openRef.current) return;
+        const msg = String(respBody.message || "");
+        if (response.status === 401 && /2fa code is required/i.test(msg)) {
+          setDeletingId("");
+          setDeleteTarget(item);
+          setDeleteCode("");
+          setStep("delete");
+        }
+        setError(localizeSensitive2FAError(msg, t, t("account.passkey_failed")));
+        return;
+      }
+      const current = itemsRef.current;
+      const next = current.filter((row) => row.id !== item.id);
+      applyPasskeys(next);
+      if (!openRef.current) return;
+      setDeletingId("");
+      setDeleteTarget(null);
+      setDeleteCode("");
+      setStep("list");
+      await load();
+    } catch (reason) {
+      if (!mountedRef.current || !openRef.current) return;
+      setError(
+        localizeSensitive2FAError(
+          reason instanceof Error ? reason.message : "",
+          t,
+          t("account.passkey_failed"),
+        ),
+      );
+    }
+  };
+
+  const submitDeletePasskey = async (
+    item: AccountPasskeySummary,
+    auth?: { code?: string; ceremony_id?: string; credential?: unknown },
+  ) => {
+    if (deleting || deletingRef.current) return;
+    if (!hasRemainingMethodsAfterDelete()) {
+      showLastMethodBlocked();
+      return;
+    }
+    deletingRef.current = true;
+    setDeleting(true);
+    setError("");
+    try {
+      await performDeletePasskey(item, auth);
+    } finally {
+      deletingRef.current = false;
+      if (mountedRef.current) setDeleting(false);
+    }
+  };
+
+  const confirmDeleteWithPasskey = async () => {
+    if (!deleteTarget || deleting || deletingRef.current) return;
+    if (!hasRemainingMethodsAfterDelete()) {
+      showLastMethodBlocked();
+      return;
+    }
+    const target = deleteTarget;
+    deletingRef.current = true;
+    setDeleting(true);
+    setError("");
+    abortCeremony();
+    const controller = new AbortController();
+    ceremonyAbort.current = controller;
+    try {
+      const assertion = await confirmAdminPasskey(controller.signal);
+      if (!mountedRef.current || !openRef.current) return;
+      await performDeletePasskey(target, assertion);
+    } catch (reason) {
+      if (!mountedRef.current || !openRef.current) return;
+      const formatted = formatPasskeyCeremonyError(reason, t, t("account.passkey_failed"));
+      if (formatted) setError(formatted);
+    } finally {
+      if (ceremonyAbort.current === controller) {
+        ceremonyAbort.current = null;
+      }
+      deletingRef.current = false;
+      if (mountedRef.current) setDeleting(false);
+    }
+  };
+
   const close = () => {
+    if (deleting) return;
     abortCeremony();
     onClose();
   };
@@ -2186,12 +2916,15 @@ function PasskeysPanel({
     <SettingsSheetDialog
       open={open}
       hideBackdrop={hideBackdrop}
+      disableClose={deleting}
       onClose={close}
       title={
         adding
           ? saveTarget === "password-manager"
             ? t("account.passkey_waiting_manager", "请在 Bitwarden 等密码管理器中确认。")
             : t("account.passkey_waiting_hello", "请在 Windows Hello 中确认。")
+          : step === "delete"
+            ? t("account.passkey_delete_title", "删除通行密钥")
           : step === "confirm"
             ? t("account.passkey_confirm_title", "确认当前账户身份")
           : step === "add"
@@ -2204,11 +2937,37 @@ function PasskeysPanel({
             onCancel={close}
             cancelLabel={t("account.cancel_add_passkey", "取消添加")}
           />
+        ) : step === "delete" && deleteTarget ? (
+          <SettingsSheetActions
+            onCancel={() => {
+              setDeleteTarget(null);
+              setDeleteCode("");
+              setError("");
+              setStep("list");
+            }}
+            cancelDisabled={deleting}
+            onConfirm={() => void submitDeletePasskey(deleteTarget)}
+            confirmLabel={t("account.passkey_delete_confirm", "确认删除")}
+            confirmColor="error"
+            confirmDisabled={deleting || !deleteCode.trim()}
+            left={
+              items.length > 0 ? (
+                <SettingsTextButton
+                  disabled={deleting}
+                  onClick={() => void confirmDeleteWithPasskey()}
+                >
+                  {t("login.passkey", "使用通行密钥")}
+                </SettingsTextButton>
+              ) : undefined
+            }
+          />
         ) : step === "confirm" ? (
           <SettingsSheetActions
             onCancel={() => {
               setPassword("");
               setTwoFa("");
+              setSsoConfirmed(false);
+              setRequireConfirm2FA(false);
               setError("");
               setConfirmKey((key) => key + 1);
               setStep("add");
@@ -2216,12 +2975,17 @@ function PasskeysPanel({
             onConfirm={() => void confirmAndRegister()}
             confirmLabel={
               confirmMode === "sso"
-                ? t("account.passkey_verify_sso_go", { provider })
+                ? ssoConfirmed
+                  ? t("account.continue_add_passkey", "继续添加")
+                  : t("account.passkey_verify_sso_go", { provider })
                 : confirmMode === "passkey"
                   ? t("account.passkey_use_existing", "使用通行密钥验证")
                   : t("account.continue_add_passkey", "继续添加")
             }
-            confirmDisabled={confirmMode === "password" && !password.trim()}
+            confirmDisabled={
+              (confirmMode === "password" && (!password.trim() || (needsConfirm2FA && !twoFa.trim()))) ||
+              (confirmMode === "sso" && ssoConfirmed && needsConfirm2FA && !twoFa.trim())
+            }
           />
         ) : step === "add" ? (
           <SettingsSheetActions
@@ -2235,21 +2999,25 @@ function PasskeysPanel({
           />
         ) : items.length === 0 ? (
           <SettingsSheetActions
-            onCancel={onClose}
+            onCancel={close}
+            cancelDisabled={deleting}
             onConfirm={() => {
               if (!windowsHelloAvailable) setSaveTarget("password-manager");
               setStep("add");
             }}
+            confirmDisabled={deleting}
             cancelLabel={t("common.back", "返回")}
             confirmLabel={t("account.add_passkey", "添加通行密钥")}
           />
         ) : (
           <SettingsSheetActions
-            onCancel={onClose}
+            onCancel={close}
+            cancelDisabled={deleting}
             onConfirm={() => {
               if (!windowsHelloAvailable) setSaveTarget("password-manager");
               setStep("add");
             }}
+            confirmDisabled={deleting}
             cancelLabel={t("common.done", "完成")}
             confirmLabel={t("account.add_passkey", "添加通行密钥")}
           />
@@ -2283,6 +3051,46 @@ function PasskeysPanel({
             ]}
           />
         </>
+      ) : step === "delete" && deleteTarget ? (
+        <Stack spacing={2}>
+          <SettingsAlert severity="warning">
+            {t(
+              "account.passkey_delete_2fa_warning",
+              "删除后，将无法再使用此通行密钥登录或确认敏感操作。请输入双重验证码或一次性恢复码（或使用通行密钥）确认删除。",
+            )}
+          </SettingsAlert>
+          <SettingsFacts
+            rows={[[t("account.passkey_name", "通行密钥名称"), deleteTarget.name || "—"]]}
+          />
+          <TextField
+            autoFocus
+            size="small"
+            fullWidth
+            name={isMobile ? undefined : "one-time-code"}
+            autoComplete={isMobile ? "off" : "one-time-code"}
+            label={t("account.2fa_otp_input_prompt")}
+            placeholder={t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码")}
+            value={deleteCode}
+            disabled={deleting}
+            onChange={(event) => setDeleteCode(sanitizeTwoFactorInput(event.target.value))}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && deleteCode.trim() && !deleting) {
+                event.preventDefault();
+                void submitDeletePasskey(deleteTarget);
+              }
+            }}
+            sx={settingsFieldSx}
+            slotProps={{
+              htmlInput: isMobile
+                ? {
+                    ...secretNotPasswordHtmlInput,
+                    inputMode: "text",
+                    maxLength: TWO_FACTOR_CODE_MAX_LENGTH,
+                  }
+                : { ...otpFieldHtmlInput, ...TWO_FACTOR_OR_RECOVERY_INPUT_PROPS, pattern: undefined },
+            }}
+          />
+        </Stack>
       ) : step === "confirm" ? (
         confirmMode === "sso" ? (
           <>
@@ -2300,6 +3108,29 @@ function PasskeysPanel({
             <Typography sx={{ fontSize: 12, color: "text.secondary", lineHeight: 1.8 }}>
               {t("account.passkey_verify_sso_caption", { provider })}
             </Typography>
+            {ssoConfirmed && needsConfirm2FA ? (
+              <TextField
+                key={`passkey-sso-otp-${confirmKey}`}
+                size="small"
+                fullWidth
+                name={isMobile ? undefined : "one-time-code"}
+                autoComplete={isMobile ? "off" : "one-time-code"}
+                label={t("account.2fa_otp_input_prompt")}
+                placeholder={t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码")}
+                value={twoFa}
+                onChange={(event) => setTwoFa(sanitizeTwoFactorInput(event.target.value))}
+                sx={settingsFieldSx}
+                slotProps={{
+                  htmlInput: isMobile
+                    ? {
+                        ...secretNotPasswordHtmlInput,
+                        inputMode: "text",
+                        maxLength: TWO_FACTOR_CODE_MAX_LENGTH,
+                      }
+                    : { ...otpFieldHtmlInput, ...TWO_FACTOR_OR_RECOVERY_INPUT_PROPS, pattern: undefined },
+                }}
+              />
+            ) : null}
           </>
         ) : confirmMode === "passkey" ? (
           <>
@@ -2330,7 +3161,7 @@ function PasskeysPanel({
               onChange={(event) => setPassword(event.target.value)}
               sx={settingsFieldSx}
             />
-            {account?.["2fa_enabled"] ? (
+            {needsConfirm2FA ? (
               <TextField
                 key={`passkey-otp-${confirmKey}`}
                 size="small"
@@ -2338,17 +3169,18 @@ function PasskeysPanel({
                 name={isMobile ? undefined : "one-time-code"}
                 autoComplete={isMobile ? "off" : "one-time-code"}
                 label={t("account.2fa_otp_input_prompt")}
+                placeholder={t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码")}
                 value={twoFa}
-                onChange={(event) => setTwoFa(event.target.value.replace(/\D/g, "").slice(0, 6))}
+                onChange={(event) => setTwoFa(sanitizeTwoFactorInput(event.target.value))}
                 sx={settingsFieldSx}
                 slotProps={{
                   htmlInput: isMobile
                     ? {
                         ...secretNotPasswordHtmlInput,
-                        inputMode: "numeric",
-                        maxLength: 6,
+                        inputMode: "text",
+                        maxLength: TWO_FACTOR_CODE_MAX_LENGTH,
                       }
-                    : otpFieldHtmlInput,
+                    : { ...otpFieldHtmlInput, ...TWO_FACTOR_OR_RECOVERY_INPUT_PROPS, pattern: undefined },
                 }}
               />
             ) : null}
@@ -2496,45 +3328,13 @@ function PasskeysPanel({
                 action={
                   deletingId === item.id ? (
                     <Stack direction="row" spacing={0.5} sx={{ flexShrink: 0 }}>
-                      <SettingsTextButton onClick={() => setDeletingId("")}>
+                      <SettingsTextButton disabled={deleting} onClick={() => setDeletingId("")}>
                         {t("common.cancel")}
                       </SettingsTextButton>
                       <SettingsTextButton
                         danger
-                        onClick={async () => {
-                          const remaining = remainingSignInMethods({
-                            passwordDisabled,
-                            hasPassword: account?.has_password !== false,
-                            oauthEnabled,
-                            ssoBound: Boolean(account?.sso_id),
-                            passkeyCount: items.length - 1,
-                          });
-                          if (remaining === 0) {
-                            setKeepOneOpen(true);
-                            setDeletingId("");
-                            return;
-                          }
-                          const response = await fetch(`/api/admin/account/passkeys/${item.id}`, {
-                            method: "DELETE",
-                          });
-                          const body = await response.json().catch(() => ({}));
-                          if (response.status === 409) {
-                            setKeepOneOpen(true);
-                            setDeletingId("");
-                            return;
-                          }
-                          if (!response.ok) {
-                            setError(body.message || t("account.passkey_failed"));
-                            return;
-                          }
-                          setDeletingId("");
-                          setItems((current) => {
-                            const next = rememberAccountPasskeys(current.filter((row) => row.id !== item.id));
-                            onCount?.(next.length);
-                            return next;
-                          });
-                          await load();
-                        }}
+                        disabled={deleting}
+                        onClick={() => void submitDeletePasskey(item)}
                       >
                         {t("account.passkey_delete_confirm", "确认删除")}
                       </SettingsTextButton>
@@ -2542,18 +3342,29 @@ function PasskeysPanel({
                   ) : renamingId === item.id ? (
                     <SettingsTextButton
                       onClick={async () => {
-                        const response = await fetch(`/api/admin/account/passkeys/${item.id}`, {
-                          method: "PATCH",
-                          headers: { "Content-Type": "application/json" },
-                          body: JSON.stringify({ name: renameValue }),
-                        });
-                        const body = await response.json().catch(() => ({}));
-                        if (!response.ok) {
-                          setError(body.message || t("account.passkey_failed"));
-                          return;
+                        setError("");
+                        try {
+                          const response = await fetch(`/api/admin/account/passkeys/${item.id}`, {
+                            method: "PATCH",
+                            credentials: "same-origin",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ name: renameValue }),
+                          });
+                          const body = await response.json().catch(() => ({} as { message?: string }));
+                          if (!mountedRef.current || !openRef.current) return;
+                          if (!response.ok) {
+                            setError(body.message || t("account.passkey_failed"));
+                            return;
+                          }
+                          setRenamingId("");
+                          await load();
+                        } catch (reason) {
+                          if (!mountedRef.current || !openRef.current) return;
+                          setError(
+                            (reason instanceof Error ? reason.message : "") ||
+                              t("account.passkey_failed"),
+                          );
                         }
-                        setRenamingId("");
-                        await load();
                       }}
                     >
                       {t("common.save")}
@@ -2573,8 +3384,26 @@ function PasskeysPanel({
                         danger
                         onClick={() => {
                           setRenamingId("");
-                          setDeletingId(item.id);
                           setError("");
+                          if (account?.["2fa_enabled"]) {
+                            const remaining = remainingSignInMethods({
+                              passwordDisabled,
+                              hasPassword: account?.has_password !== false,
+                              oauthEnabled,
+                              ssoBound: Boolean(account?.sso_id),
+                              passkeyCount: items.length - 1,
+                            });
+                            if (remaining === 0) {
+                              setKeepOneOpen(true);
+                              return;
+                            }
+                            setDeletingId("");
+                            setDeleteTarget(item);
+                            setDeleteCode("");
+                            setStep("delete");
+                            return;
+                          }
+                          setDeletingId(item.id);
                         }}
                       >
                         {t("common.delete")}

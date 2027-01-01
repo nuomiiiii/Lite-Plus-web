@@ -44,7 +44,23 @@ import {
 } from "@/components/admin/muiIcons";
 import PhotoCameraOutlined from "@mui/icons-material/PhotoCameraOutlined";
 import { updateSettingsWithToast, useSettings } from "@/lib/api";
-import { uploadArchive } from "@/utils/archiveUpload";
+import { useAccount } from "@/contexts/AccountContext";
+import { usePublicInfo } from "@/contexts/PublicInfoContext";
+import { usePasskeyAvailable } from "@/hooks/usePasskeyAvailable";
+import { formatPasskeyCeremonyError, localizeSensitive2FAError } from "@/utils/adminAuth";
+import {
+  ArchiveUploadError,
+  type ArchiveUploadAuth,
+  uploadArchive,
+} from "@/utils/archiveUpload";
+import { writeClipboardText } from "@/utils/clipboard";
+import {
+  buildSensitive2FARequestInit,
+  sanitizeTwoFactorInput,
+  TWO_FACTOR_OR_RECOVERY_INPUT_PROPS,
+} from "@/utils/twoFactorInput";
+import { createRandomSecret } from "@/utils/randomId";
+import { confirmAdminPasskey } from "@/utils/webauthn";
 import {
   createCompletedUploadState,
   createProcessingUploadState,
@@ -71,6 +87,30 @@ type SitePanel =
   | "backup"
   | null;
 
+type BackupDownloadAuth = {
+  twoFactorCode?: string;
+  ceremony_id?: string;
+  credential?: unknown;
+};
+
+class BackupDownloadError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "BackupDownloadError";
+    this.status = status;
+  }
+}
+
+function isBackupTwoFactorRequired(error: unknown): boolean {
+  return (
+    (error instanceof BackupDownloadError || error instanceof ArchiveUploadError) &&
+    error.status === 401 &&
+    /2fa code is required/i.test(error.message)
+  );
+}
+
 export default function SiteSettings() {
   const { t } = useTranslation();
   const { settings, loading, error, refetch, setSettings } = useSettings();
@@ -90,8 +130,18 @@ export default function SiteSettings() {
     });
   };
 
-  const downloadBackup = async (scope: "full" | "config") => {
-    const response = await fetch(`/api/admin/download/backup?scope=${scope}`);
+  const downloadBackup = async (
+    scope: "full" | "config",
+    auth: BackupDownloadAuth = {},
+  ) => {
+    const req = buildSensitive2FARequestInit(auth, { includeCodeInBody: false });
+    const response = await fetch(`/api/admin/download/backup?scope=${scope}`, {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: req.headers,
+      body: req.usingPasskey ? req.body : undefined,
+    });
     if (!response.ok) {
       const body = await response.text();
       let message = body || `HTTP ${response.status}`;
@@ -100,8 +150,7 @@ export default function SiteSettings() {
       } catch {
         // Keep the server response as-is when it is not JSON.
       }
-      toast.error(message);
-      throw new Error(message);
+      throw new BackupDownloadError(response.status, message);
     }
     const disposition = response.headers.get("content-disposition") || "";
     const filename =
@@ -740,11 +789,7 @@ function SharePanel({
       return;
     }
     setHoursError("");
-    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let key = "";
-    for (let i = 0; i < 8; i++) {
-      key += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
+    const key = createRandomSecret(24);
     await updateSettingsWithToast(
       {
         tempory_share_token: key,
@@ -817,7 +862,7 @@ function SharePanel({
               icon={<Copy size={16} />}
               onClick={async () => {
                 try {
-                  await navigator.clipboard.writeText(link);
+                  await writeClipboardText(link);
                   toast.success(t("copy"));
                 } catch {
                   toast.error(t("settings.site.copy_failed", "复制失败，请手动选择文本。"));
@@ -1157,14 +1202,30 @@ function BackupPanel({
 }: {
   open: boolean;
   onClose: () => void;
-  downloadBackup: (scope: "full" | "config") => Promise<void>;
+  downloadBackup: (scope: "full" | "config", auth?: BackupDownloadAuth) => Promise<void>;
 }) {
   const { t } = useTranslation();
-  const [mode, setMode] = useState<"menu" | "restore">("menu");
+  const { account } = useAccount();
+  const { publicInfo } = usePublicInfo();
+  const [mode, setMode] = useState<"menu" | "restore" | "verify_backup">("menu");
   const [downloading, setDownloading] = useState<"full" | "config" | "">("");
+  const [pendingAction, setPendingAction] = useState<
+    | { kind: "download"; scope: "full" | "config" }
+    | { kind: "restore"; file: File }
+    | null
+  >(null);
+  const passkeyAvailable = usePasskeyAvailable(open, Boolean(publicInfo?.passkey_login));
+  const [verifyCode, setVerifyCode] = useState("");
+  const [verifyError, setVerifyError] = useState("");
+  const [verifying, setVerifying] = useState(false);
   const [restoreState, setRestoreState] = useState<UploadProgressState | null>(null);
   const restoreController = useRef<AbortController | null>(null);
+  const passkeyAbortRef = useRef<AbortController | null>(null);
   const restoreStateRef = useRef<UploadProgressState | null>(null);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const opIdRef = useRef(0);
+  const isCurrentOp = (opId: number) => opIdRef.current === opId;
   const restoreCopy = useMemo(
     () => ({
       preparing: t("settings.site.phase_preparing"),
@@ -1179,11 +1240,37 @@ function BackupPanel({
     [t],
   );
 
+  useEffect(() => () => {
+    opIdRef.current += 1;
+    passkeyAbortRef.current?.abort();
+    passkeyAbortRef.current = null;
+    if (restoreStateRef.current?.canCancel) {
+      restoreController.current?.abort();
+      restoreController.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     if (open) return;
+    opIdRef.current += 1;
+    passkeyAbortRef.current?.abort();
+    passkeyAbortRef.current = null;
     setMode("menu");
     setDownloading("");
-    if (!restoreStateRef.current || restoreStateRef.current.canCancel) {
+    setPendingAction(null);
+    setVerifyCode("");
+    setVerifyError("");
+    setVerifying(false);
+    if (restoreStateRef.current?.canCancel) {
+      restoreController.current?.abort();
+      restoreController.current = null;
+    }
+    if (
+      !restoreStateRef.current ||
+      restoreStateRef.current.canCancel ||
+      restoreStateRef.current.stage === "completed" ||
+      restoreStateRef.current.stage === "failed"
+    ) {
       setRestoreState(null);
       restoreStateRef.current = null;
     }
@@ -1194,25 +1281,87 @@ function BackupPanel({
     setRestoreState(state);
   };
 
-  const uploadBackup = async (file: File) => {
-    if (!file.name.endsWith(".zip")) {
+  const startDownload = async (scope: "full" | "config") => {
+    if (account?.["2fa_enabled"]) {
+      opIdRef.current += 1;
+      setDownloading("");
+      setPendingAction({ kind: "download", scope });
+      setVerifyCode("");
+      setVerifyError("");
+      setMode("verify_backup");
+      return;
+    }
+    const opId = ++opIdRef.current;
+    setDownloading(scope);
+    try {
+      await downloadBackup(scope);
+    } catch (reason) {
+      if (!isCurrentOp(opId)) return;
+      if (isBackupTwoFactorRequired(reason)) {
+        setPendingAction({ kind: "download", scope });
+        setVerifyCode("");
+        setVerifyError("");
+        setMode("verify_backup");
+        return;
+      }
+      toast.error(
+        localizeSensitive2FAError(
+          reason instanceof Error ? reason.message : "",
+          t,
+          t("settings.site.backup_download_failed", "备份下载失败"),
+        ),
+      );
+    } finally {
+      if (isCurrentOp(opId)) setDownloading("");
+    }
+  };
+
+  const uploadBackup = async (file: File, auth?: ArchiveUploadAuth, existingOpId?: number) => {
+    if (!file.name.toLowerCase().endsWith(".zip")) {
       toast.error(t("theme.invalid_file_type", "仅支持 .zip 文件"));
       return;
     }
+    if (account?.["2fa_enabled"] && !auth) {
+      opIdRef.current += 1;
+      setDownloading("");
+      setPendingAction({ kind: "restore", file });
+      setVerifyCode("");
+      setVerifyError("");
+      setMode("verify_backup");
+      return;
+    }
+    const opId = existingOpId ?? ++opIdRef.current;
+    setDownloading("");
     const controller = new AbortController();
     restoreController.current = controller;
+    let authPassed = false;
     try {
       await uploadArchive({
         basePath: "/api/admin/upload",
         purpose: "backup",
         file,
+        auth,
         signal: controller.signal,
         onStateChange: (state) => {
+          if (!isCurrentOp(opId)) return;
+          if (state.stage === "failed") return;
+          if (state.stage === "preparing" && (auth || modeRef.current === "verify_backup")) {
+            return;
+          }
           const nextState =
             state.stage === "merging" ? createProcessingUploadState(state) : state;
+          if (state.stage === "uploading" || state.stage === "merging") {
+            authPassed = true;
+            setVerifying(false);
+            setPendingAction(null);
+            setVerifyCode("");
+            setVerifyError("");
+            setMode("menu");
+          }
           setTracked(withUploadProgressCopy(nextState, restoreCopy));
         },
       });
+      if (!isCurrentOp(opId)) return;
       setTracked(
         withUploadProgressCopy(
           createCompletedUploadState(restoreStateRef.current),
@@ -1220,15 +1369,147 @@ function BackupPanel({
         ),
       );
     } catch (reason) {
+      if (!isCurrentOp(opId)) return;
       if (reason instanceof DOMException && reason.name === "AbortError") {
         setTracked(null);
-      } else {
+        return;
+      }
+      setTracked(null);
+      if (authPassed) {
+        setPendingAction(null);
+        setVerifyCode("");
+        setVerifyError("");
+        setVerifying(false);
+        setMode("restore");
         toast.error(
-          reason instanceof Error ? reason.message : t("settings.site.backup_restore_error"),
+          localizeSensitive2FAError(
+            reason instanceof Error ? reason.message : "",
+            t,
+            t("settings.site.backup_restore_error"),
+          ),
         );
+        return;
+      }
+      if (!auth && isBackupTwoFactorRequired(reason)) {
+        setPendingAction({ kind: "restore", file });
+        setVerifyCode("");
+        setVerifyError("");
+        setMode("verify_backup");
+        return;
+      }
+      if (auth) {
+        throw reason;
+      }
+      toast.error(
+        localizeSensitive2FAError(
+          reason instanceof Error ? reason.message : "",
+          t,
+          t("settings.site.backup_restore_error"),
+        ),
+      );
+    } finally {
+      if (restoreController.current === controller) {
+        restoreController.current = null;
+      }
+    }
+  };
+
+  const runPendingAction = async (
+    auth: BackupDownloadAuth & ArchiveUploadAuth,
+    opId: number,
+  ) => {
+    const action = pendingAction;
+    if (!action) return;
+    if (action.kind === "download") {
+      await downloadBackup(action.scope, auth);
+      if (!isCurrentOp(opId)) return;
+      setPendingAction(null);
+      setVerifyCode("");
+      setMode("menu");
+      return;
+    }
+    await uploadBackup(action.file, auth, opId);
+  };
+
+  const isVerifyAuthFailure = (reason: unknown) =>
+    (reason instanceof BackupDownloadError || reason instanceof ArchiveUploadError) &&
+    (reason.status === 401 || reason.status === 429);
+
+  const handleVerifyFailure = (reason: unknown, fallback: string) => {
+    const message = localizeSensitive2FAError(
+      reason instanceof Error ? reason.message : "",
+      t,
+      fallback,
+    );
+    if (
+      modeRef.current !== "verify_backup" ||
+      (pendingAction?.kind === "restore" &&
+        reason instanceof ArchiveUploadError &&
+        !isVerifyAuthFailure(reason))
+    ) {
+      setPendingAction(null);
+      setVerifyCode("");
+      setVerifyError("");
+      setMode("restore");
+      toast.error(message);
+      return;
+    }
+    setVerifyError(message);
+  };
+
+  const confirmActionWithCode = async () => {
+    if (!pendingAction || !verifyCode.trim() || verifying) return;
+    const opId = ++opIdRef.current;
+    setDownloading("");
+    setVerifying(true);
+    setVerifyError("");
+    try {
+      await runPendingAction({ twoFactorCode: verifyCode.trim() }, opId);
+    } catch (reason) {
+      if (!isCurrentOp(opId)) return;
+      handleVerifyFailure(
+        reason,
+        t("account.tfa_code_wrong", "验证码不正确，请输入验证器中的最新验证码。"),
+      );
+    } finally {
+      if (isCurrentOp(opId)) setVerifying(false);
+    }
+  };
+
+  const confirmActionWithPasskey = async () => {
+    if (!pendingAction || verifying) return;
+    const opId = ++opIdRef.current;
+    setDownloading("");
+    setVerifying(true);
+    setVerifyError("");
+    try {
+      let assertion: { ceremony_id: string; credential: unknown };
+      try {
+        passkeyAbortRef.current?.abort();
+        const controller = new AbortController();
+        passkeyAbortRef.current = controller;
+        assertion = await confirmAdminPasskey(controller.signal);
+      } catch (reason) {
+        if (!isCurrentOp(opId)) return;
+        const formatted = formatPasskeyCeremonyError(
+          reason,
+          t,
+          t("login.passkey_failed", "通行密钥验证失败"),
+        );
+        if (formatted) setVerifyError(formatted);
+        return;
+      } finally {
+        passkeyAbortRef.current = null;
+      }
+      if (!isCurrentOp(opId)) return;
+      try {
+        await runPendingAction(assertion, opId);
+      } catch (reason) {
+        if (!isCurrentOp(opId)) return;
+        handleVerifyFailure(reason, t("login.passkey_failed", "通行密钥验证失败"));
       }
     } finally {
-      restoreController.current = null;
+      if (isCurrentOp(opId)) setVerifying(false);
     }
   };
 
@@ -1248,21 +1529,37 @@ function BackupPanel({
       restoreState.stage !== "completed" &&
       restoreState.stage !== "failed",
   );
+  const lockClose = verifying || Boolean(processing && restoreState && !restoreState.canCancel);
 
   return (
     <SettingsSheetDialog
       open={open}
       onClose={() => {
-        if (processing && restoreState && !restoreState.canCancel) return;
+        if (lockClose) return;
+        opIdRef.current += 1;
+        setDownloading("");
+        passkeyAbortRef.current?.abort();
+        passkeyAbortRef.current = null;
+        if (restoreStateRef.current?.canCancel) {
+          restoreController.current?.abort();
+          restoreController.current = null;
+        }
         setMode("menu");
-        setRestoreState(null);
+        setPendingAction(null);
+        setVerifyCode("");
+        setVerifyError("");
+        setTracked(null);
         onClose();
       }}
-      disableClose={Boolean(processing && restoreState && !restoreState.canCancel)}
+      disableClose={lockClose}
       title={
         restoreState?.stage === "completed"
           ? t("settings.site.backup_submitted_title", "备份已提交")
-          : t("settings.site.backup")
+          : mode === "verify_backup"
+            ? pendingAction?.kind === "restore"
+              ? t("settings.site.backup_verify_restore_title", "验证身份以恢复备份")
+              : t("settings.site.backup_verify_title", "验证身份以下载备份")
+            : t("settings.site.backup")
       }
       actions={
         restoreState?.stage === "completed" ? (
@@ -1270,29 +1567,65 @@ function BackupPanel({
             variant="contained"
             onClick={() => {
               setMode("menu");
-              setRestoreState(null);
+              setTracked(null);
               onClose();
             }}
           >
             {t("settings.site.got_it", "知道了")}
           </Button>
-        ) : mode === "restore" && !restoreState ? (
+        ) : restoreState && restoreState.canCancel ? (
+          <Button
+            color="inherit"
+            onClick={() => {
+              opIdRef.current += 1;
+              setDownloading("");
+              restoreController.current?.abort();
+              restoreController.current = null;
+              setTracked(null);
+              setPendingAction(null);
+              setVerifyCode("");
+              setVerifyError("");
+              setVerifying(false);
+              setMode("menu");
+            }}
+          >
+            {t("common.cancel")}
+          </Button>
+        ) : restoreState ? (
+          <Button disabled>
+            {t("settings.site.phase_processing")}
+          </Button>
+        ) : mode === "verify_backup" ? (
+          <SettingsSheetActions
+            onCancel={() => {
+              if (verifying) return;
+              setMode(pendingAction?.kind === "restore" ? "restore" : "menu");
+              setPendingAction(null);
+              setVerifyCode("");
+              setVerifyError("");
+            }}
+            cancelDisabled={verifying}
+            onConfirm={() => void confirmActionWithCode()}
+            confirmLabel={t("common.confirm")}
+            confirmDisabled={verifying || !verifyCode.trim()}
+            left={
+              passkeyAvailable ? (
+                <SettingsTextButton
+                  disabled={verifying}
+                  onClick={() => void confirmActionWithPasskey()}
+                >
+                  {t("login.passkey", "使用通行密钥")}
+                </SettingsTextButton>
+              ) : undefined
+            }
+          />
+        ) : mode === "restore" ? (
           <SettingsSheetActions
             onCancel={() => setMode("menu")}
             onConfirm={pickRestore}
             confirmLabel={t("settings.site.upload_backup", "上传备份并恢复")}
           />
-        ) : restoreState && restoreState.canCancel ? (
-          <Button
-            color="inherit"
-            onClick={() => {
-              restoreController.current?.abort();
-              setTracked(null);
-            }}
-          >
-            {t("common.cancel")}
-          </Button>
-        ) : !restoreState ? (
+        ) : (
           <Button
             variant="contained"
             onClick={() => {
@@ -1301,10 +1634,6 @@ function BackupPanel({
             }}
           >
             {t("common.done", "完成")}
-          </Button>
-        ) : (
-          <Button disabled>
-            {t("settings.site.phase_processing")}
           </Button>
         )
       }
@@ -1327,6 +1656,41 @@ function BackupPanel({
           {restoreState.detail ? (
             <Typography sx={{ fontSize: 12, color: "text.secondary" }}>{restoreState.detail}</Typography>
           ) : null}
+        </Stack>
+      ) : mode === "verify_backup" ? (
+        <Stack spacing={2}>
+          <SettingsAlert severity="info">
+            {pendingAction?.kind === "restore"
+              ? t(
+                  "settings.site.backup_verify_restore_description",
+                  "恢复备份将替换当前数据库并重启服务。请输入双重验证码或一次性恢复码（或使用通行密钥）确认操作。",
+                )
+              : t(
+                  "settings.site.backup_verify_description",
+                  "备份包含数据库与实例主密钥。请输入双重验证码或一次性恢复码（或使用通行密钥）确认下载。",
+                )}
+          </SettingsAlert>
+          {verifyError ? <SettingsAlert severity="error">{verifyError}</SettingsAlert> : null}
+          <TextField
+            autoFocus
+            fullWidth
+            autoComplete="one-time-code"
+            label={t("login.two_factor")}
+            placeholder={t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码")}
+            value={verifyCode}
+            disabled={verifying}
+            onChange={(event) =>
+              setVerifyCode(sanitizeTwoFactorInput(event.target.value))
+            }
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && verifyCode.trim() && !verifying) {
+                event.preventDefault();
+                void confirmActionWithCode();
+              }
+            }}
+            slotProps={{ htmlInput: TWO_FACTOR_OR_RECOVERY_INPUT_PROPS }}
+            sx={settingsFieldSx}
+          />
         </Stack>
       ) : mode === "restore" ? (
         <>
@@ -1355,14 +1719,7 @@ function BackupPanel({
             action={
               <SettingsTextButton
                 disabled={Boolean(downloading)}
-                onClick={async () => {
-                  setDownloading("full");
-                  try {
-                    await downloadBackup("full");
-                  } finally {
-                    setDownloading("");
-                  }
-                }}
+                onClick={() => void startDownload("full")}
               >
                 {downloading === "full" ? <CircularProgress size={14} /> : t("common.export")}
               </SettingsTextButton>
@@ -1378,14 +1735,7 @@ function BackupPanel({
             action={
               <SettingsTextButton
                 disabled={Boolean(downloading)}
-                onClick={async () => {
-                  setDownloading("config");
-                  try {
-                    await downloadBackup("config");
-                  } finally {
-                    setDownloading("");
-                  }
-                }}
+                onClick={() => void startDownload("config")}
               >
                 {downloading === "config" ? <CircularProgress size={14} /> : t("common.export")}
               </SettingsTextButton>
@@ -1396,7 +1746,10 @@ function BackupPanel({
             title={t("settings.site.backup_restore")}
             description={t("settings.site.backup_restore_short", "上传 ZIP，服务重启后应用备份")}
             action={
-              <SettingsTextButton onClick={() => setMode("restore")}>
+              <SettingsTextButton
+                disabled={Boolean(downloading)}
+                onClick={() => setMode("restore")}
+              >
                 {t("settings.site.upload_backup_file", "上传备份")}
               </SettingsTextButton>
             }

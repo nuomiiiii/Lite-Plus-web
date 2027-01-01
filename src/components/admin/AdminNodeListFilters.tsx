@@ -200,7 +200,7 @@ export default function AdminNodeListFilters({
           onChange={(event) => onSearchTermChange(event.target.value)}
           placeholder={
             searchPlaceholder ??
-            t("admin.nodeTable.searchPlaceholder", "搜索名称、IP、备注、标签、分组...")
+            t("admin.nodeTable.searchPlaceholder", "搜索名称、UUID、IP、备注、标签、分组...")
           }
           sx={ADMIN_LIST_SEARCH_SX}
           slotProps={{

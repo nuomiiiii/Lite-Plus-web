@@ -3,7 +3,11 @@ import {
   type DashboardData,
   type DashboardTrafficDayResponse,
 } from "@/utils/dashboard";
-import { readDashboardSession, writeDashboardSession } from "@/utils/dashboardSession";
+import {
+  clearDashboardSession,
+  readDashboardSession,
+  writeDashboardSession,
+} from "@/utils/dashboardSession";
 
 const dashboardRequestCacheLimit = 8;
 
@@ -105,23 +109,30 @@ export async function requestDashboardCharts(
   return request;
 }
 
-const trafficDayCache = new Map<string, DashboardTrafficDayResponse>();
+const trafficDayCache = new Map<string, { data: DashboardTrafficDayResponse; at: number }>();
 const trafficDayCacheLimit = 8;
+const trafficDayCacheTTLMs = 60 * 1000;
 let pendingTrafficDayRequest: { day: string; request: Promise<DashboardTrafficDayResponse> } | null = null;
 
-export function getCachedDashboardTrafficDay(day: string): DashboardTrafficDayResponse | null {
-  return trafficDayCache.get(day) ?? null;
+export function getCachedDashboardTrafficDay(day: string, now = Date.now()): DashboardTrafficDayResponse | null {
+  const entry = trafficDayCache.get(day);
+  if (!entry) return null;
+  if (now - entry.at >= trafficDayCacheTTLMs) {
+    trafficDayCache.delete(day);
+    return null;
+  }
+  return entry.data;
 }
 
 export function prefetchDashboardTrafficDay(day: string) {
-  if (!day || trafficDayCache.has(day)) return;
+  if (!day || getCachedDashboardTrafficDay(day)) return;
   void requestDashboardTrafficDay(day).catch(() => {
     // Hover prefetch is best-effort; clicking the bar still reports errors.
   });
 }
 
 export async function requestDashboardTrafficDay(day: string): Promise<DashboardTrafficDayResponse> {
-  const cached = trafficDayCache.get(day);
+  const cached = getCachedDashboardTrafficDay(day);
   if (cached) return cached;
   if (pendingTrafficDayRequest?.day === day) {
     return pendingTrafficDayRequest.request;
@@ -130,7 +141,7 @@ export async function requestDashboardTrafficDay(day: string): Promise<Dashboard
   const request = fetch(`/api/admin/dashboard/traffic-day?${params}`, { cache: "no-store" })
     .then((response) => readDashboardResponse<DashboardTrafficDayResponse>(response))
     .then((data) => {
-      trafficDayCache.set(day, data);
+      trafficDayCache.set(day, { data, at: Date.now() });
       if (trafficDayCache.size > trafficDayCacheLimit) {
         const oldest = trafficDayCache.keys().next().value;
         if (oldest) trafficDayCache.delete(oldest);
@@ -144,6 +155,16 @@ export async function requestDashboardTrafficDay(day: string): Promise<Dashboard
     });
   pendingTrafficDayRequest = { day, request };
   return request;
+}
+
+export function invalidateDashboardTrafficCaches(): void {
+  dashboardSummaryCache.snapshots.clear();
+  dashboardSummaryCache.pending.clear();
+  dashboardChartsCache.snapshots.clear();
+  dashboardChartsCache.pending.clear();
+  trafficDayCache.clear();
+  pendingTrafficDayRequest = null;
+  clearDashboardSession(["summary", "charts"]);
 }
 
 export function getDashboardSnapshot(key: string, accountKey = "authenticated"): DashboardData | null {

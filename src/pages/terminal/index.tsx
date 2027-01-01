@@ -33,6 +33,11 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
+import {
+  sanitizeTwoFactorInput,
+  TWO_FACTOR_OR_RECOVERY_INPUT_PROPS,
+} from "@/utils/twoFactorInput";
+import { usePasskeyAvailable } from "@/hooks/usePasskeyAvailable";
 import type { LiveDataResponse, Record as LiveRecord } from "@/types/LiveData";
 import RemoteSession, { type ConnectionState, type RemoteNode } from "./RemoteSession";
 import { getRemoteLaunchTarget } from "@/utils/remoteLaunch";
@@ -70,6 +75,7 @@ import "./Terminal.css";
 type RemoteTab = {
   id: string;
   uuid: string;
+  startDir?: string;
 };
 
 const maxTabs = 16;
@@ -193,15 +199,18 @@ function RemoteAuthFields({
           <TextField
             fullWidth
             type="text"
-            inputMode="numeric"
             autoFocus
             autoComplete="one-time-code"
             label={t("login.two_factor")}
             value={otpInput}
             error={Boolean(otpError)}
             helperText={otpError || undefined}
-            onChange={(event) => onOtp(event.target.value.replace(/\D/g, ""))}
-            slotProps={{ inputLabel: { shrink: true } }}
+            placeholder={t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码")}
+            onChange={(event) => onOtp(sanitizeTwoFactorInput(event.target.value))}
+            slotProps={{
+              inputLabel: { shrink: true },
+              htmlInput: TWO_FACTOR_OR_RECOVERY_INPUT_PROPS,
+            }}
             sx={authFieldSx}
           />
         ) : (
@@ -324,7 +333,9 @@ function TerminalWorkspaceInner() {
   const [otpInput, setOtpInput] = useState("");
   const [passwordInput, setPasswordInput] = useState("");
   const [otpError, setOtpError] = useState("");
-  const [passkeyAvailable, setPasskeyAvailable] = useState(false);
+  const passkeyAvailable = usePasskeyAvailable(
+    authorization === "required" || reauthOpen,
+  );
   const initialized = useRef(false);
   const authorizationStarted = useRef(false);
   const grantRef = useRef("");
@@ -372,7 +383,7 @@ function TerminalWorkspaceInner() {
     };
   }, [compact, workspaceEntered]);
 
-  const addTab = useCallback((uuid: string) => {
+  const addTab = useCallback((uuid: string, startDir?: string) => {
     if (!uuid) return;
     if (!isRemoteGrantLive(grantRef.current, grantExpiresAtRef.current)) {
       setReauthOpen(true);
@@ -382,7 +393,9 @@ function TerminalWorkspaceInner() {
       toast.error(t("terminal.session.max_tabs", { count: maxTabs }));
       return;
     }
-    const tab = { id: createRandomId(), uuid };
+    const tab: RemoteTab = startDir
+      ? { id: createRandomId(), uuid, startDir }
+      : { id: createRandomId(), uuid };
     setTabs((current) => [...current, tab]);
     setActiveID(tab.id);
   }, [t, tabs.length]);
@@ -398,16 +411,6 @@ function TerminalWorkspaceInner() {
       .catch(() => toast.error(t("terminal.session.load_nodes_failed")))
       .finally(() => setNodesLoaded(true));
   }, [t]);
-
-  useEffect(() => {
-    fetch("/api/admin/account/passkeys")
-      .then((response) => response.json())
-      .then((body) => {
-        const items = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
-        setPasskeyAvailable(items.length > 0);
-      })
-      .catch(() => setPasskeyAvailable(false));
-  }, []);
 
   const authorizeRemote = useCallback(async (credentials?: { password?: string; otp?: string; passkey?: boolean }) => {
     setOtpError("");
@@ -541,7 +544,7 @@ function TerminalWorkspaceInner() {
     setAuthorization("required");
   }, []);
 
-  const createRemoteSession = useCallback((uuid: string, signal?: AbortSignal) => {
+  const createRemoteSession = useCallback((uuid: string, signal?: AbortSignal, startDir?: string) => {
     let outcome: Promise<{ session_id: string; browser_ticket: string }>;
     const queued = sessionQueue.current.catch(() => undefined).then(async () => {
       const grant = grantRef.current;
@@ -549,11 +552,15 @@ function TerminalWorkspaceInner() {
         handleGrantRejected();
         throw new Error(t("terminal.session.errors.grant_required"));
       }
+      const requestBody: Record<string, string> = { uuid, grant, page_id: pageIDRef.current };
+      if (startDir) {
+        requestBody.start_dir = startDir;
+      }
       const response = await fetch("/api/admin/client/remote/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "same-origin",
-        body: JSON.stringify({ uuid, grant, page_id: pageIDRef.current }),
+        body: JSON.stringify(requestBody),
         signal,
       });
       const payload = await response.json().catch(() => ({}));
@@ -703,13 +710,13 @@ function TerminalWorkspaceInner() {
     });
   }, []);
 
-  const openNode = useCallback((uuid: string) => {
+  const openNode = useCallback((uuid: string, startDir?: string) => {
     const node = nodes.find((item) => item.uuid === uuid);
     if (!node) {
       toast.error(t("terminal.session.node_not_found"));
       return;
     }
-    addTab(uuid);
+    addTab(uuid, startDir);
   }, [addTab, nodes, t]);
 
   const openPicker = (side: PickerOrigin = "right") => {
@@ -1016,8 +1023,10 @@ function TerminalWorkspaceInner() {
                 online={online.has(tab.uuid)}
                 active={activeID === tab.id}
                 compact={compact}
+                startDir={tab.startDir}
                 createSession={createRemoteSession}
                 onDuplicate={() => openNode(tab.uuid)}
+                onOpenTerminalInDir={(dir) => openNode(tab.uuid, dir)}
                 onConnectionChange={handleConnectionChange}
               />
             );

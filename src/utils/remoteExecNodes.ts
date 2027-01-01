@@ -18,7 +18,15 @@ const normalizeSearchValue = (value: unknown) =>
     : String(value).trim().toLocaleLowerCase();
 
 export function remoteExecNodeSearchText(node: RemoteExecNodeSearchItem): string {
-  return [node.name, node.ipv4, node.ipv6, node.group, node.remark, node.tags]
+  return [
+    node.uuid,
+    node.name,
+    node.ipv4,
+    node.ipv6,
+    node.group,
+    node.remark,
+    node.tags,
+  ]
     .map(normalizeSearchValue)
     .filter(Boolean)
     .join("\n");

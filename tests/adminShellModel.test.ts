@@ -8,25 +8,21 @@ import {
   type GithubReleaseInfo,
 } from "../src/components/admin/shell/adminShellModel.ts";
 
-test("parses Lite version hash and still reads Komari comments", () => {
+test("parses Lite version hash comments from release notes", () => {
   assert.equal(
     parseReleaseVersionHash("<!-- lite-version-hash: AbC1234 -->\nnotes"),
     "abc1234",
   );
   assert.equal(
     parseReleaseVersionHash("<!-- komari-version-hash: old9876 -->\nnotes"),
-    "old9876",
+    null,
   );
   assert.equal(parseReleaseVersionHash("no hash here"), null);
 });
 
-test("hides both Lite and Komari version-hash comments from release notes", () => {
+test("hides Lite version-hash comments from release notes", () => {
   assert.equal(
     visibleReleaseBody("<!-- lite-version-hash: abc1234 -->\n\n- keep this"),
-    "- keep this",
-  );
-  assert.equal(
-    visibleReleaseBody("<!-- komari-version-hash: old9876 -->\n\n- keep this"),
     "- keep this",
   );
 });

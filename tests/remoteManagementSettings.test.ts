@@ -128,7 +128,7 @@ test("MCP authorized dialog copies the approve callback URL", () => {
   assert.match(mcpSource, /mcp\.copy_callback/);
   assert.match(mcpSource, /mcp\.redirect_uri/);
   assert.match(mcpSource, /overflowWrap: "anywhere"/);
-  assert.match(mcpSource, /navigator\.clipboard\?\.writeText\(callbackURL\)/);
+  assert.match(mcpSource, /writeClipboardText\(callbackURL\)/);
   assert.doesNotMatch(mcpSource, /console\.log\(/);
   const zhCN = JSON.parse(readFileSync("src/i18n/locales/zh_CN.json", "utf8"));
   const en = JSON.parse(readFileSync("src/i18n/locales/en.json", "utf8"));

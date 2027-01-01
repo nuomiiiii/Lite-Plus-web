@@ -1869,6 +1869,31 @@ html[data-admin-shell-active="true"] .admin-nodemgt-record-table td:last-child {
   padding-right: 20px;
 }
 
+[data-admin-shell] .admin-nodemgt-record-table.is-compact th,
+[data-admin-shell] .admin-nodemgt-record-table.is-compact td,
+[data-admin-shell] .admin-nodemgt-record-table.is-compact .admin-table-header th,
+html[data-admin-shell-active="true"] .admin-nodemgt-record-table.is-compact th,
+html[data-admin-shell-active="true"] .admin-nodemgt-record-table.is-compact td,
+html[data-admin-shell-active="true"] .admin-nodemgt-record-table.is-compact .admin-table-header th {
+  padding-left: 8px;
+  padding-right: 8px;
+}
+
+[data-admin-shell] .admin-nodemgt-record-table.is-compact th:first-child,
+[data-admin-shell] .admin-nodemgt-record-table.is-compact td:first-child,
+html[data-admin-shell-active="true"] .admin-nodemgt-record-table.is-compact th:first-child,
+html[data-admin-shell-active="true"] .admin-nodemgt-record-table.is-compact td:first-child {
+  padding-left: 10px;
+  padding-right: 2px;
+}
+
+[data-admin-shell] .admin-nodemgt-record-table.is-compact th:last-child,
+[data-admin-shell] .admin-nodemgt-record-table.is-compact td:last-child,
+html[data-admin-shell-active="true"] .admin-nodemgt-record-table.is-compact th:last-child,
+html[data-admin-shell-active="true"] .admin-nodemgt-record-table.is-compact td:last-child {
+  padding-right: 12px;
+}
+
 [data-admin-shell] .admin-nodemgt-record-table .admin-nodemgt-col-fluid,
 html[data-admin-shell-active="true"] .admin-nodemgt-record-table .admin-nodemgt-col-fluid {
   min-width: 0;
@@ -1894,6 +1919,13 @@ html[data-admin-shell-active="true"] .admin-nodemgt-record-table.is-column-sized
   width: 100% !important;
   min-width: 0 !important;
   max-width: 100%;
+}
+
+[data-admin-shell] .admin-nodemgt-record-table.is-compact.is-column-sized,
+html[data-admin-shell-active="true"] .admin-nodemgt-record-table.is-compact.is-column-sized {
+  width: max-content !important;
+  min-width: 100% !important;
+  max-width: none !important;
 }
 
 [data-admin-shell] .admin-nodemgt-row-actions,

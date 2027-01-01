@@ -14,6 +14,30 @@ import Tab from "@mui/material/Tab";
 import Tabs from "@mui/material/Tabs";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
+import useMediaQuery from "@mui/material/useMediaQuery";
+import {
+  closestCenter,
+  DndContext,
+  DragOverlay,
+  KeyboardSensor,
+  MeasuringStrategy,
+  PointerSensor,
+  pointerWithin,
+  TouchSensor,
+  useDndContext,
+  useSensor,
+  useSensors,
+  type CollisionDetection,
+  type DragEndEvent,
+} from "@dnd-kit/core";
+import { restrictToVerticalAxis } from "@dnd-kit/modifiers";
+import {
+  arrayMove,
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -46,6 +70,7 @@ import {
   Copy,
   Cpu,
   Globe,
+  GripVertical,
   Layers3,
   LinkIcon,
   LockKeyhole,
@@ -95,7 +120,16 @@ import { confirmAdminPasskey } from "@/utils/webauthn";
 import { toast } from "sonner";
 import { AppDialogContent, Dialog, Flex } from "@/components/admin/ui";
 import { displayExpiryInput, inboundFirewallUnavailable, inboundNeedsFirewallGrant, moveAdjacentIDs, nodemgtErrorMessage, normalizeExpiryInput, outboundFieldsFromInbound, outboundPasswordFromInbound, outboundTagConflict, outboundTagFromInbound, randomInboundPort, randomRealityShortID, shareSNI, stripFirewallGrantFields, uuidForInbound } from "./inboundToOutbound";
-import { deliveryPending, deliveryStatusOf, reverseDeliveryCommand, toastRouteAfterSync } from "./routeDeliveryToast";
+import { configDeliveryCommand, deliveryPending, deliveryStatusOf, reverseDeliveryCommand, toastRouteAfterSync } from "./routeDeliveryToast";
+import {
+  applyReorderedUserIDs,
+  formatTrafficMultiplier,
+  normalizeTrafficMultiplierValue,
+  parseTrafficMultiplierInput,
+  remainingDaysInfo,
+  sortSubscriptionsByUsers,
+  sortUsersByOrder,
+} from "./userListHelpers";
 import { parseShareLink } from "./shareLink";
 import {
   emptyNodemgtTemplates,
@@ -280,9 +314,9 @@ function asList(data: unknown): any[] {
 }
 
 function mergeById(rows: any[], row: any) {
-  const id = str(row?.id);
+  const id = str(row?.id || row?.node_uuid);
   if (!id) return rows;
-  const idx = rows.findIndex((item) => str(item?.id) === id);
+  const idx = rows.findIndex((item) => str(item?.id || item?.node_uuid) === id);
   if (idx < 0) return [...rows, row];
   const prev = rows[idx];
   const next = rows.slice();
@@ -296,7 +330,10 @@ function byCreatedAt(a: any, b: any) {
 
 function userViewFromUpsert(raw: any) {
   if (!raw || typeof raw !== "object") return null;
-  const view = { ...raw };
+  const view = {
+    ...raw,
+    traffic_multiplier: raw.traffic_multiplier,
+  };
   delete view.secret;
   return str(view.id) ? view : null;
 }
@@ -309,11 +346,13 @@ function normalizeDialStack(raw: unknown) {
 
 function nodeForm(row?: any): FormMap {
   const nodeUUID = str(row?.node_uuid || row?.id);
+  const mult = normalizeTrafficMultiplierValue(row?.traffic_multiplier);
   return {
     id: nodeUUID,
     node_uuid: nodeUUID,
     dial_stack: normalizeDialStack(row?.dial_stack),
     xray_doh: Array.isArray(row?.xray_doh) ? row.xray_doh.join("\n") : "",
+    traffic_multiplier: String(mult),
   };
 }
 
@@ -322,7 +361,13 @@ function upsertedRow(kind: SheetKind, raw: any) {
   if (kind === "node") {
     const uuid = str(raw?.node_uuid);
     if (!uuid) return null;
-    return { ...raw, id: uuid, dial_stack: normalizeDialStack(raw?.dial_stack) };
+    return {
+      ...raw,
+      id: uuid,
+      dial_stack: normalizeDialStack(raw?.dial_stack),
+      xray_doh: raw?.xray_doh,
+      traffic_multiplier: raw?.traffic_multiplier,
+    };
   }
   if (!raw || typeof raw !== "object" || raw.ok === true || !str(raw.id)) return null;
   const row = stripFirewallGrantFields(raw);
@@ -596,6 +641,7 @@ function inboundForm(row?: any): FormMap {
 }
 
 function userForm(row?: any): FormMap {
+  const mult = normalizeTrafficMultiplierValue(row?.traffic_multiplier);
   return {
     id: str(row?.id),
     username: str(row?.username),
@@ -605,6 +651,7 @@ function userForm(row?: any): FormMap {
     flow: str(row?.flow),
     rate_mbps: bpsToMbps(Number(row?.rate_limit_bps || 0)),
     device_limit: row?.device_limit == null ? "0" : str(row.device_limit),
+    traffic_multiplier: String(mult),
     expires_at: toDateTimeLocal(row?.expires_at || row?.assignment_ends_at),
     traffic_reset_day: str(row?.traffic_reset_day, "0"),
     status: str(row?.status, "active"),
@@ -2339,7 +2386,7 @@ function userNodeIDs(row: any, inboundRows: any[]) {
 
 function userDeliveryCmd(row: any, inboundRows: any[], commands: any[]) {
   const cmds = userNodeIDs(row, inboundRows)
-    .map((id) => commands.find((item) => str(item?.node_uuid) === id))
+    .map((id) => configDeliveryCommand(commands.find((item) => str(item?.node_uuid) === id)))
     .filter(Boolean);
   return cmds.find((cmd) => inboundTouched(row, cmd)) || cmds[0];
 }
@@ -2376,12 +2423,15 @@ function freshChainCmd(row: any, commands: any[]) {
 function chainDeliveryCmd(row: any, commands: any[]) {
   const memberIDs = new Set(chainNodeIDs(row));
   const memberCmds = [...memberIDs]
-    .map((id) => commands.find((item) => str(item?.node_uuid) === id))
+    .map((id) => configDeliveryCommand(commands.find((item) => str(item?.node_uuid) === id)))
     .filter(Boolean);
-  const leftCmds = commands.filter((cmd) => {
-    const id = str(cmd?.node_uuid);
-    return id && !memberIDs.has(id);
-  });
+  const leftCmds = commands
+    .filter((cmd) => {
+      const id = str(cmd?.node_uuid);
+      return id && !memberIDs.has(id);
+    })
+    .map((cmd) => configDeliveryCommand(cmd))
+    .filter(Boolean);
   return freshChainCmd(row, memberCmds) || freshChainCmd(row, leftCmds) || memberCmds[0];
 }
 
@@ -2985,7 +3035,10 @@ export default function PlusAdminPage() {
     return counts;
   }, [users]);
 
-  const nodeDelivery = useCallback((uuid: string) => deliveryByNode.get(uuid), [deliveryByNode]);
+  const nodeDelivery = useCallback(
+    (uuid: string) => configDeliveryCommand(deliveryByNode.get(uuid)),
+    [deliveryByNode],
+  );
   const nodeDialStackOf = useCallback(
     (uuid: string) => normalizeDialStack(nodeProfileByUuid.get(uuid)?.dial_stack),
     [nodeProfileByUuid],
@@ -3014,10 +3067,15 @@ export default function PlusAdminPage() {
         .sort((a, b) => inboundSortKey(a) - inboundSortKey(b) || String(a.created_at || "").localeCompare(String(b.created_at || ""))),
     [inbounds, matchNode, matchSearch],
   );
-  const visibleUsers = useMemo(() => {
-    const visibleUsers = users.filter((row) => !isRelayAccount(row) && matchSearch(row, ["username", "display_name", "plan_name", "status"])).slice().sort(byCreatedAt);
-    return visibleUsers;
-  }, [matchSearch, users]);
+  const orderedAllUsers = useMemo(
+    () => sortUsersByOrder(users.filter((row) => !isRelayAccount(row))),
+    [users],
+  );
+  const visibleUsers = useMemo(
+    () => orderedAllUsers.filter((row) => matchSearch(row, ["username", "display_name", "plan_name", "status"])),
+    [matchSearch, orderedAllUsers],
+  );
+  const userReorderEnabled = !normalizedSearch;
   const visiblePlans = useMemo(
     () => plans.filter((row) => matchSearch(row, ["name"])),
     [matchSearch, plans],
@@ -3027,13 +3085,13 @@ export default function PlusAdminPage() {
     [certs, matchNode, matchSearch],
   );
   const nonRelaySubs = useMemo(
-    () => subs.filter((row) => !isRelayAccount(row)),
-    [subs],
+    () => sortSubscriptionsByUsers(subs.filter((row) => !isRelayAccount(row)), orderedAllUsers),
+    [orderedAllUsers, subs],
   );
-  const visibleSubs = useMemo(() => {
-    const visibleSubs = subs.filter((row) => !isRelayAccount(row) && matchSearch(row, ["user_id", "format", "token"]));
-    return visibleSubs;
-  }, [matchSearch, subs]);
+  const visibleSubs = useMemo(
+    () => nonRelaySubs.filter((row) => matchSearch(row, ["user_id", "username", "format", "token"])),
+    [matchSearch, nonRelaySubs],
+  );
   const visibleOutbounds = useMemo(() => {
     const visibleOutbounds = outbounds.filter((row) => !chainManaged(row) && matchNode(row) && matchSearch(row, ["name", "protocol", "address"])).slice().sort(byCreatedAt);
     return visibleOutbounds;
@@ -3090,14 +3148,16 @@ export default function PlusAdminPage() {
       .filter((node) => nodeFilterSet.size === 0 || nodeFilterSet.has(node.value))
       .filter((node) => matchSearch({ name: node.label }, ["name"]))
       .map((node) => {
-        const cmd = deliveryByNode.get(node.value);
+        const cmd = configDeliveryCommand(deliveryByNode.get(node.value));
         const sample = sampleByNode.get(node.value);
         const status = sample ? inboundDeliveryOf(sample, cmd) : deliveryStatusOf(cmd);
+        const profile = nodeProfileByUuid.get(node.value);
         return {
           node_uuid: node.value,
           name: node.label,
-          dial_stack: normalizeDialStack(nodeProfileByUuid.get(node.value)?.dial_stack),
-          xray_doh: nodeProfileByUuid.get(node.value)?.xray_doh,
+          dial_stack: normalizeDialStack(profile?.dial_stack),
+          xray_doh: profile?.xray_doh,
+          traffic_multiplier: profile?.traffic_multiplier,
           status,
           last_error: status === "failed" ? cmd?.last_error : undefined,
           updated_at: cmd?.updated_at || cmd?.created_at,
@@ -3673,24 +3733,31 @@ export default function PlusAdminPage() {
           }
         }
         const existing = inbounds.find((row) => str(row.id) === form.id) || null;
-        const needsGrant = inboundNeedsFirewallGrant(form, existing, Boolean(inboundNodeOf(form.node_uuid)));
-        if (needsGrant) {
-          if (form.firewall_allow === "true" && form.enabled !== "false") {
-            const reason = inboundFirewallReason(form.node_uuid);
-            if (reason) {
-              setError(firewallUnavailableLabel(reason));
-              return;
-            }
+        const stacks = inboundStacksForNode(inboundNodeOf(form.node_uuid));
+        const stack = stacks.includes(form.stack as (typeof STACKS)[number]) ? form.stack : stacks[0] || form.stack;
+        const effectiveForm: FormMap = { ...form, stack };
+        const newNodePresent = Boolean(inboundNodeOf(form.node_uuid));
+        if (effectiveForm.firewall_allow === "true" && effectiveForm.enabled !== "false" && inboundNeedsFirewallGrant(effectiveForm, existing, newNodePresent, false)) {
+          const reason = inboundFirewallReason(form.node_uuid);
+          if (reason) {
+            setError(firewallUnavailableLabel(reason));
+            return;
           }
+        }
+        const needsGrant = inboundNeedsFirewallGrant(
+          effectiveForm,
+          existing,
+          !inboundFirewallReason(form.node_uuid),
+          existing ? !inboundFirewallReason(str(existing.node_uuid)) : false,
+        );
+        if (needsGrant) {
           if (!firewallGrant && !isRemoteGrantLive(grantRef.current, grantExpiresAtRef.current)) {
             setFwAuthPending("save");
             setFwAuthOpen(true);
             return;
           }
         }
-        const stacks = inboundStacksForNode(inboundNodeOf(form.node_uuid));
-        const stack = stacks.includes(form.stack as (typeof STACKS)[number]) ? form.stack : stacks[0] || form.stack;
-        const body: Record<string, unknown> = inboundUpsertBody({ ...form, stack });
+        const body: Record<string, unknown> = inboundUpsertBody(effectiveForm);
         if (needsGrant) {
           body.grant = firewallGrant || await authorizeFirewall("", "", false);
           body.page_id = pageIDRef.current;
@@ -3707,6 +3774,11 @@ export default function PlusAdminPage() {
           setError(t("nodemgt.invalid_reset_day"));
           return;
         }
+        const mult = parseTrafficMultiplierInput(form.traffic_multiplier);
+        if (!mult.ok) {
+          setError(t("nodemgt.invalid_traffic_multiplier"));
+          return;
+        }
         const extraLinks = extraLinksPayload(form.extra_links);
         if (extraLinks.some((row) => row.enabled && !row.value.trim())) {
           setError(t("nodemgt.extra_link_value_required"));
@@ -3721,6 +3793,7 @@ export default function PlusAdminPage() {
           flow: form.flow,
           rate_limit_bps: mbpsToBps(form.rate_mbps),
           device_limit: Number(form.device_limit || 0),
+          traffic_multiplier: mult.value,
           expires_at: fromDateTimeLocal(form.expires_at),
           traffic_reset_day: resetDay,
           status: form.enabled === "false" ? (form.status === "expired" ? "expired" : "disabled") : "active",
@@ -3830,10 +3903,16 @@ export default function PlusAdminPage() {
           setError(t("nodemgt.node_help"));
           return;
         }
+        const mult = parseTrafficMultiplierInput(form.traffic_multiplier);
+        if (!mult.ok) {
+          setError(t("nodemgt.invalid_traffic_multiplier"));
+          return;
+        }
         saved = await call("admin:nodemgt.node.upsert", {
           node_uuid: form.node_uuid,
           dial_stack: normalizeDialStack(form.dial_stack),
           xray_doh: (form.xray_doh || "").split(/\s+/).filter(Boolean),
+          traffic_multiplier: mult.value,
         });
       }
       const row = upsertedRow(sheet.kind, saved);
@@ -3862,8 +3941,8 @@ export default function PlusAdminPage() {
       const params: Record<string, unknown> = { id };
       if (method === "admin:nodemgt.inbound.delete") {
         const row = inbounds.find((item) => str(item?.id) === id);
-        const nodePresent = Boolean(inboundNodeOf(str(row?.node_uuid)));
-        const linked = nodePresent && (Boolean(row?.firewall_linked) || (sheet?.kind === "inbound" && sheet.form.id === id && sheet.form.firewall_allow === "true"));
+        const remoteAllowed = !inboundFirewallReason(str(row?.node_uuid));
+        const linked = remoteAllowed && (Boolean(row?.firewall_linked) || (sheet?.kind === "inbound" && sheet.form.id === id && sheet.form.firewall_allow === "true"));
         if (linked) {
           if (!firewallGrant && !isRemoteGrantLive(grantRef.current, grantExpiresAtRef.current)) {
             fwDeleteIdRef.current = id;
@@ -3895,22 +3974,22 @@ export default function PlusAdminPage() {
       let saved: any;
       if (kind === "inbound") {
         if (row.firewall_linked && inboundNodeOf(str(row.node_uuid))) {
-          if (enabled) {
-            const reason = inboundFirewallReason(row.node_uuid);
-            if (reason) {
-              toast.error(firewallUnavailableLabel(reason));
-              return;
-            }
-          }
-          if (!firewallGrant && !isRemoteGrantLive(grantRef.current, grantExpiresAtRef.current)) {
-            fwToggleRef.current = { row, enabled };
-            setFwAuthPending("toggle");
-            setFwAuthOpen(true);
+          const reason = inboundFirewallReason(row.node_uuid);
+          if (enabled && reason) {
+            toast.error(firewallUnavailableLabel(reason));
             return;
           }
           const body: Record<string, unknown> = inboundUpsertBody({ ...inboundForm(row), enabled: formEnabled });
-          body.grant = firewallGrant || await authorizeFirewall("", "", false);
-          body.page_id = pageIDRef.current;
+          if (!reason) {
+            if (!firewallGrant && !isRemoteGrantLive(grantRef.current, grantExpiresAtRef.current)) {
+              fwToggleRef.current = { row, enabled };
+              setFwAuthPending("toggle");
+              setFwAuthOpen(true);
+              return;
+            }
+            body.grant = firewallGrant || await authorizeFirewall("", "", false);
+            body.page_id = pageIDRef.current;
+          }
           saved = takeFirewallResult(await call("admin:nodemgt.inbound.upsert", body));
         } else {
           saved = await call("admin:nodemgt.inbound.upsert", inboundUpsertBody({ ...inboundForm(row), enabled: formEnabled }));
@@ -4011,6 +4090,54 @@ export default function PlusAdminPage() {
     }
     const withPort = port > 0 && !rest.includes(":") ? `${rest}:${port}` : rest;
     return `${scheme}${withPort}${path}`;
+  };
+
+  const reorderSeqRef = useRef(0);
+  const lastCommittedReorderSeqRef = useRef(0);
+  const reorderBaselineRef = useRef<{ users: any[]; page: number } | null>(null);
+  const reorderUsers = async (orderedIDs: string[], destinationPage: number) => {
+    if (!orderedIDs.length) return;
+    const seq = ++reorderSeqRef.current;
+    if (!reorderBaselineRef.current) {
+      reorderBaselineRef.current = { users, page: listPager.page };
+    }
+    commitRows("users", (rows) => applyReorderedUserIDs(rows, orderedIDs));
+    listPager.setPage(destinationPage);
+    if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+      try {
+        navigator.vibrate([30, 10, 30]);
+      } catch {
+        // Ignore vibrate failures on restricted browsers.
+      }
+    }
+    try {
+      const updated = await call("admin:nodemgt.user.reorder", { ids: orderedIDs });
+      if (Array.isArray(updated) && seq > lastCommittedReorderSeqRef.current) {
+        lastCommittedReorderSeqRef.current = seq;
+        if (seq !== reorderSeqRef.current) {
+          if (reorderBaselineRef.current) {
+            reorderBaselineRef.current = { users: updated, page: destinationPage };
+          }
+          return;
+        }
+        reorderBaselineRef.current = null;
+        commitRows("users", () => updated);
+        return;
+      }
+      if (seq !== reorderSeqRef.current) return;
+      reorderBaselineRef.current = null;
+    } catch (err) {
+      if (seq === reorderSeqRef.current) {
+        const baseline = reorderBaselineRef.current;
+        reorderBaselineRef.current = null;
+        if (baseline) {
+          commitRows("users", () => baseline.users);
+          listPager.setPage(baseline.page);
+        }
+        void load({ force: true, reload: true }).catch(() => undefined);
+      }
+      toast.error(nodemgtErrorMessage(err, t));
+    }
   };
 
   const copySubURL = async (row: any) => {
@@ -4637,21 +4764,34 @@ export default function PlusAdminPage() {
                   render: (row) => (row.fallback_direct ? t("nodemgt.builtin_direct") : "—"),
                 },
                 { key: "delivery", label: t("nodemgt.col_delivery"), width: "8%", render: (row) => {
-                  if (row.mode === "reverse") return (
-                    <div className="flex flex-wrap gap-1">
-                      {chainNodeIDs(row).map((id) => {
-                        const cmd = reverseDeliveryCommand(deliveryByNode.get(id), row.updated_at);
-                        return (
-                          <span key={id} title={nodeName(id)}>
-                            <DeliveryChip
-                              status={deliveryStatusOf(cmd)}
-                              error={cmd?.last_error}
-                            />
-                          </span>
-                        );
-                      })}
-                    </div>
-                  );
+                  if (row.mode === "reverse") {
+                    let srcUpdatedAt = "";
+                    let srcUpdatedMs = -Infinity;
+                    for (const src of row.sources || []) {
+                      const srcInboundId = str(src?.source_inbound_id);
+                      const ts = srcInboundId ? str(inboundById.get(srcInboundId)?.updated_at) : "";
+                      const ms = ts ? Date.parse(ts) : Number.NaN;
+                      if (Number.isFinite(ms) && ms > srcUpdatedMs) {
+                        srcUpdatedMs = ms;
+                        srcUpdatedAt = ts;
+                      }
+                    }
+                    return (
+                      <div className="flex flex-wrap gap-1">
+                        {chainNodeIDs(row).map((id) => {
+                          const cmd = reverseDeliveryCommand(deliveryByNode.get(id), row.updated_at, srcUpdatedAt || undefined);
+                          return (
+                            <span key={id} title={nodeName(id)}>
+                              <DeliveryChip
+                                status={deliveryStatusOf(cmd)}
+                                error={cmd?.last_error}
+                              />
+                            </span>
+                          );
+                        })}
+                      </div>
+                    );
+                  }
                   const cmd = chainDeliveryCmd(row, delivery);
                   return <DeliveryChip status={inboundDeliveryOf(row, cmd)} error={inboundTouched(row, cmd) ? cmd?.last_error : undefined} />;
                 } },
@@ -4817,13 +4957,35 @@ export default function PlusAdminPage() {
               loading={loading}
               fixed
               rows={listPager.pageItems}
+              sortable={{
+                enabled: userReorderEnabled,
+                allItems: visibleUsers,
+                page: listPager.page,
+                pageSize: listPager.pageSize,
+                onReorder: (orderedIDs, destinationPage) => void reorderUsers(orderedIDs, destinationPage),
+                dragTitle: (row) => str(row.username) || str(row.display_name) || str(row.id),
+                renderPagination: (prevDropId, nextDropId) => (
+                  <AdminPagination
+                    page={listPager.page}
+                    total={listRows.length}
+                    pageSize={listPager.pageSize}
+                    onPageChange={listPager.setPage}
+                    onPageSizeChange={listPager.setPageSize}
+                    previousDropId={prevDropId}
+                    nextDropId={nextDropId}
+                    showSummary={false}
+                    showWhenEmpty
+                  />
+                ),
+              }}
               columns={[
-                { key: "username", label: t("nodemgt.col_username"), width: "11%" },
-                { key: "inbounds", label: t("nodemgt.col_inbounds"), width: "12%", render: (row) => <InboundOverflow names={row.inbound_names || []} /> },
-                { key: "plan", label: t("nodemgt.col_plan"), width: "6%", render: (row) => row.plan_name || "—" },
+                { key: "username", label: t("nodemgt.col_username"), width: "8%", minWidth: 84 },
+                { key: "inbounds", label: t("nodemgt.col_inbounds"), width: "8%", minWidth: 78, render: (row) => <InboundOverflow names={row.inbound_names || []} /> },
+                { key: "plan", label: t("nodemgt.col_plan"), width: "5%", minWidth: 48, render: (row) => row.plan_name || "—" },
                 {
                   key: "presence",
-                  width: "6%",
+                  width: "5%",
+                  minWidth: 52,
                   label: t("nodemgt.col_presence"),
                   render: (row) => (
                     <Box
@@ -4838,7 +5000,8 @@ export default function PlusAdminPage() {
                 },
                 {
                   key: "online_ips",
-                  width: "8%",
+                  width: "6%",
+                  minWidth: 62,
                   label: t("nodemgt.col_online_ips"),
                   render: (row) => {
                     const ips = liveOnlineIPs(row);
@@ -4853,23 +5016,27 @@ export default function PlusAdminPage() {
                     );
                   },
                 },
-                { key: "status", label: t("nodemgt.col_status"), width: "6%", render: (row) => <StatusChip value={row.status} /> },
-                { key: "delivery", label: t("nodemgt.col_delivery"), width: "6%", render: (row) => {
+                { key: "status", label: t("nodemgt.col_status"), width: "5%", minWidth: 52, render: (row) => <StatusChip value={row.status} /> },
+                { key: "delivery", label: t("nodemgt.col_delivery"), width: "6%", minWidth: 68, render: (row) => {
                   const cmd = userDeliveryCmd(row, inbounds, delivery);
                   return <DeliveryChip status={inboundDeliveryOf(row, cmd)} error={inboundTouched(row, cmd) ? cmd?.last_error : undefined} />;
                 } },
-                { key: "quota", label: t("nodemgt.col_quota_bytes"), width: "8%", render: (row) => formatQuotaLabel(row.used_bytes || 0, row.quota_bytes || 0, "—") },
-                { key: "rate", label: t("nodemgt.col_rate_limit_bps"), width: "6%", render: (row) => formatMbpsLabel(row.rate_limit_bps || 0, t("nodemgt.unlimited")) },
-                { key: "ends", label: t("nodemgt.col_expires"), width: "10%", render: (row) => formatWhen(row.expires_at || row.assignment_ends_at) },
+                { key: "quota", label: t("nodemgt.col_quota_bytes"), width: "6%", minWidth: 70, render: (row) => formatQuotaLabel(row.used_bytes || 0, row.quota_bytes || 0, "—") },
+                { key: "traffic_multiplier", label: t("nodemgt.col_traffic_multiplier"), width: "6%", minWidth: 74, render: (row) => <TrafficMultiplierCell value={row.traffic_multiplier} /> },
+                { key: "rate", label: t("nodemgt.col_rate_limit_bps"), width: "5%", minWidth: 58, render: (row) => formatMbpsLabel(row.rate_limit_bps || 0, t("nodemgt.unlimited")) },
+                { key: "ends", label: t("nodemgt.col_expires"), width: "10%", minWidth: 108, render: (row) => formatWhen(row.expires_at || row.assignment_ends_at) },
+                { key: "remaining_days", label: t("nodemgt.col_remaining_days"), width: "6%", minWidth: 74, render: (row) => <RemainingDaysCell expiresAt={row.expires_at || row.assignment_ends_at} /> },
                 {
                   key: "reset",
                   width: "6%",
+                  minWidth: 74,
                   label: t("nodemgt.col_traffic_reset_day"),
                   render: (row) => (Number(row.traffic_reset_day) > 0 ? t("nodemgt.reset_day_value", { day: row.traffic_reset_day }) : t("nodemgt.reset_day_off")),
                 },
                 {
                   key: "actions",
-                  width: "12%",
+                  width: "18%",
+                  minWidth: 190,
                   label: t("nodemgt.col_actions"),
                   render: (row) => (
                     <RowActions>
@@ -4949,7 +5116,8 @@ export default function PlusAdminPage() {
                   key: "delivery",
                   label: t("nodemgt.col_delivery"),
                   render: (row) => {
-                    const cmd = nodeDelivery(row.node_uuid);
+                    const rawCmd = deliveryByNode.get(row.node_uuid);
+                    const cmd = deliveryStatusOf(rawCmd) === "superseded" ? configDeliveryCommand(rawCmd) : rawCmd;
                     return (
                       <DeliveryChip
                         status={inboundDeliveryOf(row, cmd)}
@@ -5041,18 +5209,27 @@ export default function PlusAdminPage() {
                 { key: "name", label: t("nodemgt.col_node"), render: (row) => row.name || nodeName(row.node_uuid) },
                 {
                   key: "dial_stack",
-                  width: "16%",
+                  width: "14%",
                   label: t("nodemgt.col_dial_stack"),
                   render: (row) => t(`nodemgt.stack_${normalizeDialStack(row.dial_stack)}`),
                 },
                 {
+                  key: "traffic_multiplier",
+                  width: "11%",
+                  minWidth: 96,
+                  label: t("nodemgt.col_traffic_multiplier"),
+                  render: (row) => <TrafficMultiplierCell value={row.traffic_multiplier} />,
+                },
+                {
                   key: "status",
+                  width: "10%",
+                  minWidth: 96,
                   label: t("nodemgt.col_delivery"),
                   render: (row) => <DeliveryChip status={row.status} error={row.last_error} />,
                 },
                 {
                   key: "last_error",
-                  width: "22%",
+                  width: "19%",
                   label: t("nodemgt.col_last_error"),
                   render: (row) =>
                     row.last_error ? (
@@ -5084,6 +5261,7 @@ export default function PlusAdminPage() {
               ]}
             />
           )}
+          {tab === "users" ? null : (
           <AdminPagination
             page={listPager.page}
             total={listRows.length}
@@ -5093,6 +5271,7 @@ export default function PlusAdminPage() {
             showSummary={false}
             showWhenEmpty
           />
+          )}
           </Box>
         </AdminListShell>
       )}
@@ -5579,6 +5758,13 @@ export default function PlusAdminPage() {
                   <Field label={t("nodemgt.rate_mbps")} value={sheet.form.rate_mbps} onChange={(value) => setForm({ rate_mbps: value })} helper={t("nodemgt.rate_scope")} />
                   <Field label={t("nodemgt.col_device_limit")} value={sheet.form.device_limit} onChange={(value) => setForm({ device_limit: value })} helper={t("nodemgt.ip_limit_help")} />
                 </TwoCol>
+                <Field
+                  label={t("nodemgt.traffic_multiplier")}
+                  value={sheet.form.traffic_multiplier}
+                  onChange={(value) => setForm({ traffic_multiplier: value })}
+                  placeholder="1"
+                  helper={t("nodemgt.traffic_multiplier_user_help")}
+                />
               </>
             ) : null}
             {sheetTab === "inbounds" ? (
@@ -6203,6 +6389,13 @@ export default function PlusAdminPage() {
               options={DIAL_STACKS.map((value) => ({ value, label: t(`nodemgt.stack_${value}`) }))}
               helper={t("nodemgt.dial_stack_help")}
             />
+            <Field
+              label={t("nodemgt.traffic_multiplier")}
+              value={sheet.form.traffic_multiplier}
+              onChange={(value) => setForm({ traffic_multiplier: value })}
+              placeholder="1"
+              helper={t("nodemgt.traffic_multiplier_node_help")}
+            />
             <XrayDoHEditor
               value={sheet.form.xray_doh}
               onChange={(value) => setForm({ xray_doh: value })}
@@ -6403,7 +6596,7 @@ function columnMinWidth(column: RecordColumn) {
   if (column.minWidth !== undefined) return column.minWidth;
   switch (column.key) {
     case "actions":
-      return 152;
+      return 164;
     case "delivery":
       return 80;
     case "dial_stack":
@@ -6446,12 +6639,215 @@ function columnMinWidths(columns: RecordColumn[]): TableColumnWidths {
   return out;
 }
 
+function TrafficMultiplierCell({ value }: { value: unknown }) {
+  const num = normalizeTrafficMultiplierValue(value);
+  const label = formatTrafficMultiplier(num);
+  const color = num === 1 ? "blue" : num < 1 ? "green" : "orange";
+  return <Badge color={color}>{label}</Badge>;
+}
+
+function RemainingDaysCell({ expiresAt }: { expiresAt: unknown }) {
+  const { t } = useTranslation();
+  const info = remainingDaysInfo(expiresAt);
+  if (info.kind === "none") return <>{"—"}</>;
+  if (info.kind === "expired") return <Badge color="red">{t("nodemgt.remaining_expired")}</Badge>;
+  if (info.kind === "less_than_one") return <Badge color="orange">{t("nodemgt.remaining_less_than_day")}</Badge>;
+  const label = t("nodemgt.remaining_days_value", { days: info.days });
+  return <Badge color={info.days <= 7 ? "orange" : "blue"}>{label}</Badge>;
+}
+
+const NODEMGT_PREV_PAGE_DROP_ID = "nodemgt-sortable-page-prev";
+const NODEMGT_NEXT_PAGE_DROP_ID = "nodemgt-sortable-page-next";
+const NODEMGT_DND_MODIFIERS = [restrictToVerticalAxis];
+const NODEMGT_DND_MEASURING = { droppable: { strategy: MeasuringStrategy.BeforeDragging } };
+const NODEMGT_DND_AUTO_SCROLL = { enabled: false };
+
+const nodemgtSortableCollisionDetection: CollisionDetection = (args) => {
+  const pointerHits = pointerWithin(args);
+  const pageHit = pointerHits.find(
+    (entry) => entry.id === NODEMGT_PREV_PAGE_DROP_ID || entry.id === NODEMGT_NEXT_PAGE_DROP_ID,
+  );
+  if (pageHit) return [pageHit];
+  const itemContainers = args.droppableContainers.filter(
+    (container) => container.id !== NODEMGT_PREV_PAGE_DROP_ID && container.id !== NODEMGT_NEXT_PAGE_DROP_ID,
+  );
+  const itemPointerHits = pointerHits.filter(
+    (entry) => entry.id !== NODEMGT_PREV_PAGE_DROP_ID && entry.id !== NODEMGT_NEXT_PAGE_DROP_ID,
+  );
+  if (itemPointerHits.length > 0) return itemPointerHits;
+  return closestCenter({ ...args, droppableContainers: itemContainers });
+};
+
+type RecordTableSortable = {
+  enabled: boolean;
+  allItems: any[];
+  page: number;
+  pageSize: number;
+  onReorder: (orderedIDs: string[], destinationPage: number) => void;
+  dragTitle: (row: any) => string;
+  renderPagination?: (prevDropId: string, nextDropId: string) => ReactNode;
+};
+
+function renderRecordTableCells(
+  row: any,
+  columns: RecordColumn[],
+  id?: string,
+  activeWidths?: TableColumnWidths | null,
+) {
+  return columns.map((column) => {
+    const content = column.render ? column.render(row) : str(row[column.key], "—");
+    const sized = id ? activeWidths?.[column.key] : undefined;
+    return (
+      <TableCell
+        key={column.key}
+        className={columnClassName(column)}
+        data-label={column.label}
+        title={typeof content === "string" ? content : undefined}
+        style={tableColumnStyle(sized)}
+      >
+        {content}
+      </TableCell>
+    );
+  });
+}
+
+function recordMobileCells(row: any, columns: RecordColumn[]): [string, ReactNode][] {
+  const skip = recordMobileSkipKeys(row);
+  return columns
+    .filter((column) => !skip.has(column.key))
+    .map((column) => [
+      column.label,
+      column.render ? column.render(row) : str(row[column.key], "—"),
+    ]);
+}
+
+function SortableDragHandleButton({
+  attributes,
+  listeners,
+  reorderEnabled,
+  mobile = false,
+}: {
+  attributes: Record<string, any>;
+  listeners: Record<string, any> | undefined;
+  reorderEnabled: boolean;
+  mobile?: boolean;
+}) {
+  const { t } = useTranslation();
+  return (
+    <button
+      type="button"
+      {...attributes}
+      {...listeners}
+      disabled={!reorderEnabled}
+      className={`inline-flex ${mobile ? "size-10 touch-manipulation select-none" : "size-6 transition-colors"} shrink-0 items-center justify-center rounded-md text-[var(--gray-9)] ${
+        reorderEnabled
+          ? "cursor-grab hover:bg-[var(--accent-a3)] hover:text-[var(--accent-11)] active:cursor-grabbing"
+          : "cursor-not-allowed opacity-40"
+      }`}
+      style={{ touchAction: "none" }}
+      title={
+        reorderEnabled
+          ? t("admin.nodeTable.dragToReorder", "长按拖拽重新排序")
+          : t("admin.nodeTable.clearFilterToReorder", "清除搜索和筛选后可调整顺序")
+      }
+      aria-label={t("admin.nodeTable.dragToReorder", "长按拖拽重新排序")}
+    >
+      <GripVertical size={mobile ? 18 : 16} />
+    </button>
+  );
+}
+
+function SortableRecordRow({
+  row,
+  columns,
+  id,
+  activeWidths,
+  reorderEnabled,
+}: {
+  row: any;
+  columns: RecordColumn[];
+  id?: string;
+  activeWidths?: TableColumnWidths | null;
+  reorderEnabled: boolean;
+}) {
+  const { t } = useTranslation();
+  const { attributes, listeners, setNodeRef, isDragging } = useSortable({
+    id: str(row.id),
+    disabled: !reorderEnabled,
+    animateLayoutChanges: () => false,
+  });
+  return (
+    <TableRow
+      ref={setNodeRef}
+      className={isDragging ? "admin-node-sortable-origin" : undefined}
+    >
+      <TableCell className="w-[34px] !align-middle" data-label={t("common.sort", "排序")}>
+        <div className="flex items-center">
+          <SortableDragHandleButton attributes={attributes} listeners={listeners} reorderEnabled={reorderEnabled} />
+        </div>
+      </TableCell>
+      {renderRecordTableCells(row, columns, id, activeWidths)}
+    </TableRow>
+  );
+}
+
+function SortableMobileRecordCard({
+  row,
+  columns,
+  action,
+  reorderEnabled,
+}: {
+  row: any;
+  columns: RecordColumn[];
+  action: ReactNode;
+  reorderEnabled: boolean;
+}) {
+  const { attributes, listeners, setNodeRef, isDragging } = useSortable({
+    id: str(row.id),
+    disabled: !reorderEnabled,
+    animateLayoutChanges: () => false,
+  });
+  return (
+    <AdminMobileListCard
+      ref={setNodeRef}
+      dense
+      style={isDragging ? { opacity: 0.35 } : undefined}
+      title={recordMobileTitle(row)}
+      headerExtra={
+        <SortableDragHandleButton attributes={attributes} listeners={listeners} reorderEnabled={reorderEnabled} mobile />
+      }
+      cells={recordMobileCells(row, columns)}
+      actions={action}
+    />
+  );
+}
+
+function RecordTableDragPreview({
+  rows,
+  dragTitle,
+}: {
+  rows: any[];
+  dragTitle: (row: any) => string;
+}) {
+  const { active } = useDndContext();
+  if (!active) return null;
+  const row = rows.find((item) => str(item.id) === String(active.id));
+  if (!row) return null;
+  return (
+    <div className="admin-node-drag-overlay flex h-[52px] cursor-grabbing items-center gap-2 rounded-md border border-[var(--gray-a5)] bg-[var(--color-panel-solid)] px-3 shadow-md">
+      <GripVertical size={16} className="shrink-0 text-[var(--gray-9)]" />
+      <span className="truncate text-sm font-medium">{dragTitle(row)}</span>
+    </div>
+  );
+}
+
 function RecordTable({
   id,
   rows,
   columns,
   empty,
   loading,
+  sortable,
 }: {
   id?: string;
   rows: any[];
@@ -6459,8 +6855,12 @@ function RecordTable({
   loading?: boolean;
   fixed?: boolean;
   columns: RecordColumn[];
+  sortable?: RecordTableSortable;
 }) {
   const { t } = useTranslation();
+  const compact = id === "users";
+  const isDesktop = useMediaQuery("(min-width: 1024px)", { noSsr: true });
+  const sortColWidth = sortable ? 34 : 0;
   const keys = columns.map((column) => column.key);
   const mins = columnMinWidths(columns);
   const preferred = columnPreferredWidths(columns);
@@ -6469,8 +6869,48 @@ function RecordTable({
     keys,
     mins,
     preferred,
-    enabled: Boolean(id) && rows.length > 0,
+    enabled: Boolean(id) && rows.length > 0 && (!sortable || isDesktop),
+    leadingFixedWidth: sortColWidth,
+    allowOverflow: compact,
   });
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+  const stopDragging = () => {
+    document.body.classList.remove("admin-node-dragging");
+  };
+  useEffect(() => stopDragging, []);
+  const handleDragStart = () => {
+    document.body.classList.add("admin-node-dragging");
+  };
+  const handleDragEnd = (event: DragEndEvent) => {
+    stopDragging();
+    if (!sortable || !sortable.enabled) return;
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const all = sortable.allItems;
+    const oldIndex = all.findIndex((item) => str(item.id) === String(active.id));
+    if (oldIndex < 0) return;
+    const totalPages = Math.max(1, Math.ceil(all.length / sortable.pageSize));
+    let destinationPage = sortable.page;
+    let newIndex = -1;
+    if (over.id === NODEMGT_PREV_PAGE_DROP_ID) {
+      if (sortable.page <= 1) return;
+      destinationPage = sortable.page - 1;
+      newIndex = Math.min(all.length - 1, destinationPage * sortable.pageSize - 1);
+    } else if (over.id === NODEMGT_NEXT_PAGE_DROP_ID) {
+      if (sortable.page >= totalPages) return;
+      destinationPage = sortable.page + 1;
+      newIndex = Math.min(all.length - 1, (destinationPage - 1) * sortable.pageSize);
+    } else {
+      newIndex = all.findIndex((item) => str(item.id) === String(over.id));
+    }
+    if (newIndex < 0 || newIndex === oldIndex) return;
+    const moved = arrayMove(all, oldIndex, newIndex);
+    sortable.onReorder(moved.map((item) => str(item.id)).filter(Boolean), destinationPage);
+  };
   const lastKey = keys[keys.length - 1];
   const actionCol = columns.find((column) => column.key === "actions");
   if (!rows.length) {
@@ -6484,22 +6924,32 @@ function RecordTable({
       );
     }
     if (!empty) return null;
-    return <Box className="km-admin-list-empty">{empty}</Box>;
+    return (
+      <>
+        <Box className="km-admin-list-empty">{empty}</Box>
+        {sortable?.renderPagination?.("", "")}
+      </>
+    );
   }
   const forwarding = id === "chains";
   const desktop = forwarding ? "@container (min-width: 1024px)" : "@media (min-width: 1024px)";
-  return (
+  const rowIds = rows.map((row) => str(row.id));
+  const renderDesktop = !sortable || isDesktop;
+  const renderMobile = !sortable || !isDesktop;
+  const tableContent = (
     <Box sx={forwarding ? { containerType: "inline-size" } : undefined}>
+      {renderDesktop ? (
       <Box
         ref={id ? resize.wrapRef : undefined}
-        className="admin-responsive-table-wrap overflow-x-hidden"
-        sx={{ display: "none", [desktop]: { display: "block" } }}
+        className={compact ? "admin-responsive-table-wrap overflow-x-auto" : "admin-responsive-table-wrap overflow-x-hidden"}
+        sx={sortable ? { display: "block" } : { display: "none", [desktop]: { display: "block" } }}
       >
         <Table
           container={false}
-          className={`admin-responsive-table admin-nodemgt-record-table w-full is-fixed${id && resize.activeWidths ? " is-column-sized" : ""}`}
+          className={`admin-responsive-table admin-nodemgt-record-table w-full is-fixed${compact ? " is-compact" : ""}${id && resize.activeWidths ? " is-column-sized" : ""}`}
         >
           <colgroup>
+            {sortable ? <col style={{ width: sortColWidth }} /> : null}
             {columns.map((column) => {
               const sized = id ? resize.activeWidths?.[column.key] : undefined;
               const width = sized ?? columnWidth(column);
@@ -6508,6 +6958,11 @@ function RecordTable({
           </colgroup>
           <TableHeader>
             <TableRow>
+              {sortable ? (
+                <TableHead style={{ width: sortColWidth, minWidth: sortColWidth, maxWidth: sortColWidth }}>
+                  <span className="sr-only">{t("common.sort", "排序")}</span>
+                </TableHead>
+              ) : null}
               {columns.map((column) => {
                 const sized = id ? resize.activeWidths?.[column.key] : undefined;
                 const isLast = column.key === lastKey;
@@ -6543,50 +6998,80 @@ function RecordTable({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {rows.map((row, index) => (
-              <TableRow key={row.id || index}>
-                {columns.map((column) => {
-                  const content = column.render ? column.render(row) : str(row[column.key], "—");
-                  const sized = id ? resize.activeWidths?.[column.key] : undefined;
-                  return (
-                    <TableCell
-                      key={column.key}
-                      className={columnClassName(column)}
-                      data-label={column.label}
-                      title={typeof content === "string" ? content : undefined}
-                      style={tableColumnStyle(sized)}
-                    >
-                      {content}
-                    </TableCell>
-                  );
-                })}
-              </TableRow>
-            ))}
+            {sortable ? (
+              <SortableContext items={rowIds} strategy={verticalListSortingStrategy}>
+                {rows.map((row, index) => (
+                  <SortableRecordRow
+                    key={row.id || index}
+                    row={row}
+                    columns={columns}
+                    id={id}
+                    activeWidths={resize.activeWidths}
+                    reorderEnabled={sortable.enabled}
+                  />
+                ))}
+              </SortableContext>
+            ) : (
+              rows.map((row, index) => (
+                <TableRow key={row.id || index}>
+                  {renderRecordTableCells(row, columns, id, resize.activeWidths)}
+                </TableRow>
+              ))
+            )}
           </TableBody>
         </Table>
       </Box>
-      <Box sx={{ [desktop]: { display: "none" } }}>
-        <AdminMobileCardStack>
-          {rows.map((row, index) => {
-            const skip = recordMobileSkipKeys(row);
-            const action = actionCol?.render?.(row);
-            return (
+      ) : null}
+      {renderMobile ? (
+      <Box sx={sortable ? { display: "block" } : { [desktop]: { display: "none" } }}>
+        {sortable ? (
+          <SortableContext items={rowIds} strategy={verticalListSortingStrategy}>
+            <AdminMobileCardStack>
+              {rows.map((row, index) => (
+                <SortableMobileRecordCard
+                  key={row.id || index}
+                  row={row}
+                  columns={columns}
+                  action={actionCol?.render?.(row)}
+                  reorderEnabled={sortable.enabled}
+                />
+              ))}
+            </AdminMobileCardStack>
+          </SortableContext>
+        ) : (
+          <AdminMobileCardStack>
+            {rows.map((row, index) => (
               <AdminMobileListCard
                 key={row.id || index}
                 dense
                 title={recordMobileTitle(row)}
-                cells={columns
-                  .filter((column) => !skip.has(column.key))
-                  .map((column) => [
-                    column.label,
-                    column.render ? column.render(row) : str(row[column.key], "—"),
-                  ])}
-                actions={action}
+                cells={recordMobileCells(row, columns)}
+                actions={actionCol?.render?.(row)}
               />
-            );
-          })}
-        </AdminMobileCardStack>
+            ))}
+          </AdminMobileCardStack>
+        )}
       </Box>
+      ) : null}
     </Box>
+  );
+  if (!sortable) return tableContent;
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={nodemgtSortableCollisionDetection}
+      autoScroll={NODEMGT_DND_AUTO_SCROLL}
+      measuring={NODEMGT_DND_MEASURING}
+      modifiers={NODEMGT_DND_MODIFIERS}
+      onDragStart={handleDragStart}
+      onDragEnd={handleDragEnd}
+      onDragCancel={stopDragging}
+    >
+      {tableContent}
+      {sortable.renderPagination?.(NODEMGT_PREV_PAGE_DROP_ID, NODEMGT_NEXT_PAGE_DROP_ID)}
+      <DragOverlay dropAnimation={null} zIndex={1600}>
+        <RecordTableDragPreview rows={sortable.allItems} dragTitle={sortable.dragTitle} />
+      </DragOverlay>
+    </DndContext>
   );
 }

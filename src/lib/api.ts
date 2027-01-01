@@ -20,6 +20,7 @@ export interface SettingsResponse {
   cors_origin_check_enabled: boolean;
   auto_order_new_clients_by_region: boolean;
   allow_remote_management: boolean;
+  remote_idle_timeout_minutes: number;
   allow_mcp: boolean;
   github_proxy: string;
   geo_ip_enabled: boolean;
@@ -40,6 +41,7 @@ const createDefaultSettings = (): SettingsResponse => ({
   cors_origin_check_enabled: true,
   auto_order_new_clients_by_region: false,
   allow_remote_management: false,
+  remote_idle_timeout_minutes: 30,
   allow_mcp: false,
   github_proxy: "",
   geo_ip_enabled: false,

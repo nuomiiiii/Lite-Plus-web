@@ -658,6 +658,12 @@ html.remote-terminal-open.dark .remote-metric-bar {
   display: none;
 }
 
+.terminal-page .xterm-helper-textarea {
+  outline: none !important;
+  box-shadow: none !important;
+  caret-color: transparent !important;
+}
+
 .remote-reconnect {
   position: absolute;
   inset: 0;

@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback, type CSSProperties, type KeyboardEvent } from "react";
+import { useSearchParams } from "react-router-dom";
 import Loading from "@/components/loading";
 import { NodeDetailsProvider, useNodeDetails } from "@/contexts/NodeDetailsContext";
 import { AdminNodeLiveDataProvider } from "@/hooks/use-admin-node-live-data";
@@ -27,6 +28,12 @@ import {
     isRemoteGrantLive,
 } from "@/utils/remoteSession";
 import { createRandomId } from "@/utils/randomId";
+import { writeClipboardText } from "@/utils/clipboard";
+import {
+    sanitizeTwoFactorInput,
+    TWO_FACTOR_OR_RECOVERY_INPUT_PROPS,
+} from "@/utils/twoFactorInput";
+import { usePasskeyAvailable } from "@/hooks/usePasskeyAvailable";
 import { isExecTimeoutResult, localizeExecResult } from "@/utils/execResult";
 import { useAccount } from "@/contexts/AccountContext";
 import {
@@ -122,8 +129,22 @@ const ExecContent = () => {
     const { t } = useTranslation();
     const { nodeDetail, isLoading, error } = useNodeDetails();
     const { account } = useAccount();
+    const [searchParams] = useSearchParams();
     const [command, setCommand] = useState("");
     const [selectedNodes, setSelectedNodes] = useState<string[]>([]);
+    const preselectedFromQueryRef = useRef(false);
+
+    useEffect(() => {
+        if (preselectedFromQueryRef.current || !Array.isArray(nodeDetail) || nodeDetail.length === 0) return;
+        const raw = searchParams.get("nodes");
+        if (!raw) return;
+        const validSet = new Set(nodeDetail.map((n) => n.uuid));
+        const requested = raw.split(",").map((s) => s.trim()).filter((id) => validSet.has(id));
+        if (requested.length > 0) {
+            setSelectedNodes(Array.from(new Set(requested)));
+            preselectedFromQueryRef.current = true;
+        }
+    }, [nodeDetail, searchParams]);
     const [executing, setExecuting] = useState(false);
     const [results, setResults] = useState<TaskResult[]>([]);
     const [taskId, setTaskId] = useState<string | null>(null);
@@ -132,7 +153,7 @@ const ExecContent = () => {
     const [commandEditorHeight, setCommandEditorHeight] = useState(COMMAND_EDITOR_COLLAPSED_HEIGHT);
     const [passwordInput, setPasswordInput] = useState("");
     const [twoFaCode, setTwoFaCode] = useState("");
-    const [passkeyAvailable, setPasskeyAvailable] = useState(false);
+    const passkeyAvailable = usePasskeyAvailable();
     const twoFaEnabled = Boolean(account?.["2fa_enabled"]);
     const grantRef = useRef("");
     const grantExpiresAtRef = useRef(0);
@@ -172,16 +193,6 @@ const ExecContent = () => {
         grantExpiresAtRef.current = stored.expiresAt;
         if (stored.pageID) pageIDRef.current = stored.pageID;
         setHasGrant(true);
-    }, []);
-
-    useEffect(() => {
-        fetch("/api/admin/account/passkeys")
-            .then((response) => response.json())
-            .then((body) => {
-                const items = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
-                setPasskeyAvailable(items.length > 0);
-            })
-            .catch(() => setPasskeyAvailable(false));
     }, []);
 
     useEffect(() => {
@@ -544,9 +555,13 @@ const ExecContent = () => {
         }
     };
 
-    const copyOutput = (output: string) => {
-        navigator.clipboard.writeText(output);
-        toast.success(t("common.success"));
+    const copyOutput = async (output: string) => {
+        try {
+            await writeClipboardText(output);
+            toast.success(t("common.success"));
+        } catch {
+            toast.error(t("copy_failed", "复制失败"));
+        }
     };
 
     const selectedNodeNames = selectedNodes.map(uuid => {
@@ -683,17 +698,20 @@ const ExecContent = () => {
                             size="small"
                             className="w-full sm:w-64"
                             type={twoFaEnabled ? "text" : "password"}
-                            inputMode={twoFaEnabled ? "numeric" : undefined}
                             autoComplete={twoFaEnabled ? "one-time-code" : "current-password"}
-                            aria-label={twoFaEnabled ? t("admin.nodeTable.twoFactorCode") : t("terminal.session.reauth_password_prompt")}
-                            placeholder={twoFaEnabled ? t("admin.nodeTable.twoFactorCode") : t("login.password")}
+                            placeholder={twoFaEnabled ? t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码") : t("login.password")}
                             value={twoFaEnabled ? twoFaCode : passwordInput}
                             onChange={(e) => {
                                 const value = (e.target as HTMLInputElement).value;
-                                if (twoFaEnabled) setTwoFaCode(value.replace(/\D/g, "").slice(0, 6));
+                                if (twoFaEnabled) setTwoFaCode(sanitizeTwoFactorInput(value));
                                 else setPasswordInput(value);
                             }}
-                            slotProps={{ htmlInput: twoFaEnabled ? { maxLength: 6 } : undefined }}
+                            slotProps={{
+                                htmlInput: {
+                                    ...(twoFaEnabled ? TWO_FACTOR_OR_RECOVERY_INPUT_PROPS : {}),
+                                    "aria-label": twoFaEnabled ? t("admin.nodeTable.twoFactorCode") : t("terminal.session.reauth_password_prompt"),
+                                },
+                            }}
                             sx={{
                                 "& .MuiOutlinedInput-root": {
                                     height: 40,

@@ -1,10 +1,9 @@
 export function wildcardHost(host: string) {
-  const value = host.trim().toLowerCase();
+  const value = host.replace(/\s+/g, "").toLowerCase().replace(/\[::\]/g, "::");
   return (
     !value ||
     value === "0.0.0.0" ||
     value === "::" ||
-    value === "[::]" ||
     value === "*" ||
     value === "0.0.0.0,::" ||
     value === "::,0.0.0.0"
@@ -370,15 +369,18 @@ export function inboundFirewallUnavailable(
 }
 
 export function inboundNeedsFirewallGrant(
-  form: { firewall_allow?: string; enabled?: string; port?: string; protocol?: string; stack?: string; transport?: string },
-  existing?: { firewall_linked?: boolean; enabled?: boolean; port?: number; protocol?: string; stack?: string; transport?: string } | null,
+  form: { node_uuid?: string; firewall_allow?: string; enabled?: string; port?: string; protocol?: string; stack?: string; transport?: string },
+  existing?: { node_uuid?: string; firewall_linked?: boolean; enabled?: boolean; port?: number; protocol?: string; stack?: string; transport?: string } | null,
   nodePresent = true,
+  oldNodePresent = nodePresent,
 ) {
-  if (!nodePresent) return false;
   const wantAllow = form.firewall_allow === "true";
   const wasLinked = Boolean(existing?.firewall_linked);
-  if (!wantAllow) return wasLinked;
-  if (!wasLinked) return true;
+  const movedNode = Boolean(existing) && String(existing?.node_uuid || "").trim() !== String(form.node_uuid || "").trim();
+  if (wasLinked && movedNode && oldNodePresent) return true;
+  if (!nodePresent) return false;
+  if (!wantAllow) return wasLinked && !movedNode;
+  if (!wasLinked || movedNode) return true;
   if ((existing?.enabled !== false) !== (form.enabled !== "false")) return true;
   if (Number(existing?.port || 0) !== Number(form.port || 0)) return true;
   if (String(existing?.protocol || "") !== String(form.protocol || "")) return true;

@@ -70,7 +70,7 @@ test("disabling direct built-in HTTPS returns to the current page over HTTP", ()
       },
       "test-recovery",
     ),
-    "http://[2001:db8::12]:25881/admin/settings/reverse-proxy?tab=https&_komari_http_recovery=test-recovery#certificate",
+    "http://[2001:db8::12]:25881/admin/settings/reverse-proxy?tab=https&_lite_http_recovery=test-recovery#certificate",
   );
   assert.equal(
     buildHTTPFallbackURL("http://panel.example.com:25881", {
@@ -164,6 +164,7 @@ test("Cloudflare token guidance keeps readable vertical rhythm", () => {
 
 test("install hint does not say Docker ships cloudflared", () => {
   assert.match(page, /LITE_CLOUDFLARED_BIN/);
+  assert.doesNotMatch(page, /KOMARI_CLOUDFLARED_TOKEN/);
   assert.doesNotMatch(page, /non-Docker/);
   for (const filename of localeFiles) {
     const locale = JSON.parse(readFileSync(`src/i18n/locales/${filename}`, "utf8"));
@@ -171,6 +172,10 @@ test("install hint does not say Docker ships cloudflared", () => {
     assert.equal(typeof hint, "string", filename);
     assert.match(hint, /LITE_CLOUDFLARED_BIN/);
     assert.doesNotMatch(hint, /非 Docker|non-Docker|Docker 以外/);
+    const envHint = locale.settings.reverse_proxy.env_token_hint;
+    assert.equal(typeof envHint, "string", filename);
+    assert.match(envHint, /LITE_CLOUDFLARED_TOKEN/);
+    assert.doesNotMatch(envHint, /KOMARI_CLOUDFLARED_TOKEN/);
   }
 });
 

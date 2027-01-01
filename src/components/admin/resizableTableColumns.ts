@@ -18,10 +18,13 @@ export function readTableColumnWidths(
   try {
     const raw = localStorage.getItem(storageKey)
     if (!raw) return null
-    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+    const record = parsed as Record<string, unknown>
     const columns: TableColumnWidths = {}
     for (const key of keys) {
-      const value = parsed[key]
+      if (!Object.prototype.hasOwnProperty.call(record, key)) return null
+      const value = record[key]
       if (typeof value !== "number" || !Number.isFinite(value)) return null
       columns[key] = clampTableColumnWidth(value, mins[key] ?? 64)
     }
@@ -124,48 +127,65 @@ export function useResizableTableColumns({
   mins,
   preferred,
   enabled = true,
+  leadingFixedWidth = 0,
+  allowOverflow = false,
 }: {
   storageKey: string
   keys: string[]
   mins: TableColumnWidths
   preferred: TableColumnWidths
   enabled?: boolean
+  leadingFixedWidth?: number
+  allowOverflow?: boolean
 }) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const resizeLock = useRef(false)
-  const keysKey = keys.join("\0")
-  const minsKey = keys.map((key) => `${key}:${mins[key] ?? 64}`).join("|")
-  const preferredKey = keys.map((key) => `${key}:${preferred[key] ?? 64}`).join("|")
-  const stableKeys = useMemo(() => keysKey.split("\0").filter(Boolean), [keysKey])
+  const cleanupResizeRef = useRef<(() => void) | null>(null)
+  const keysJson = JSON.stringify(keys)
+  const minsJson = JSON.stringify(keys.map((key) => mins[key] ?? 64))
+  const preferredJson = JSON.stringify(keys.map((key) => preferred[key] ?? 64))
+  const stableKeys = useMemo(() => JSON.parse(keysJson) as string[], [keysJson])
   const stableMins = useMemo(() => {
+    const vals = JSON.parse(minsJson) as number[]
     const next: TableColumnWidths = {}
-    for (const part of minsKey.split("|")) {
-      const sep = part.lastIndexOf(":")
-      if (sep < 0) continue
-      next[part.slice(0, sep)] = Number(part.slice(sep + 1))
-    }
+    stableKeys.forEach((key, index) => {
+      next[key] = vals[index] ?? 64
+    })
     return next
-  }, [minsKey])
+  }, [stableKeys, minsJson])
   const stablePreferred = useMemo(() => {
+    const vals = JSON.parse(preferredJson) as number[]
     const next: TableColumnWidths = {}
-    for (const part of preferredKey.split("|")) {
-      const sep = part.lastIndexOf(":")
-      if (sep < 0) continue
-      next[part.slice(0, sep)] = Number(part.slice(sep + 1))
-    }
+    stableKeys.forEach((key, index) => {
+      next[key] = vals[index] ?? 64
+    })
     return next
-  }, [preferredKey])
+  }, [stableKeys, preferredJson])
   const [custom, setCustom] = useState<TableColumnWidths | null>(() =>
     readTableColumnWidths(storageKey, stableKeys, stableMins),
   )
+  const customRef = useRef<TableColumnWidths | null>(custom)
   const [defaults, setDefaults] = useState<TableColumnWidths | null>(null)
   const layoutMode = custom ? "custom" : "default"
   const activeWidths = custom ?? defaults
 
   useEffect(() => {
+    customRef.current = custom
+  }, [custom])
+
+  useEffect(() => {
     setCustom(readTableColumnWidths(storageKey, stableKeys, stableMins))
     setDefaults(null)
-  }, [storageKey, keysKey, minsKey])
+  }, [storageKey, stableKeys, stableMins])
+
+  useEffect(() => {
+    if (!enabled) {
+      cleanupResizeRef.current?.()
+    }
+    return () => {
+      cleanupResizeRef.current?.()
+    }
+  }, [enabled])
 
   useEffect(() => {
     if (!enabled || !storageKey) return
@@ -173,11 +193,13 @@ export function useResizableTableColumns({
     if (!root) return
     const fit = () => {
       if (resizeLock.current) return
-      const width = tableWrapWidth(root)
+      const width = Math.max(0, tableWrapWidth(root) - leadingFixedWidth)
       if (width < 1) return
       if (layoutMode === "custom") {
         setCustom((current) => {
           if (!current) return current
+          const curSum = stableKeys.reduce((sum, key) => sum + (current[key] ?? 0), 0)
+          if (allowOverflow && curSum >= width) return current
           return fitTableColumnWidths(stableKeys, current, width, stableMins)
         })
         return
@@ -189,11 +211,12 @@ export function useResizableTableColumns({
     const observer = new ResizeObserver(fit)
     observer.observe(root)
     return () => observer.disconnect()
-  }, [enabled, layoutMode, storageKey, keysKey, minsKey, preferredKey, stableKeys, stableMins, stablePreferred])
+  }, [allowOverflow, enabled, layoutMode, leadingFixedWidth, storageKey, stableKeys, stableMins, stablePreferred])
 
   const startResize = useCallback(
     (column: string, event: ReactPointerEvent<HTMLElement>) => {
-      if (event.button !== 0) return
+      if (!enabled || event.button !== 0) return
+      cleanupResizeRef.current?.()
       const index = stableKeys.indexOf(column)
       const partner = stableKeys[index + 1]
       if (!partner) return
@@ -201,13 +224,19 @@ export function useResizableTableColumns({
       event.stopPropagation()
       const row = event.currentTarget.closest("tr")
       const cells = row ? [...row.querySelectorAll("th")] : []
-      if (cells.length !== stableKeys.length) return
+      const leadingOffset = leadingFixedWidth > 0 && cells.length === stableKeys.length + 1 ? 1 : 0
+      if (cells.length - leadingOffset !== stableKeys.length) return
       const measured: TableColumnWidths = {}
       stableKeys.forEach((key, cellIndex) => {
-        measured[key] = Math.round(cells[cellIndex].getBoundingClientRect().width)
+        measured[key] = Math.round(cells[cellIndex + leadingOffset].getBoundingClientRect().width)
       })
-      const container = tableWrapWidth(wrapRef.current)
-      const baseline = container > 0 ? fitTableColumnWidths(stableKeys, measured, container, stableMins) : measured
+      const container = Math.max(0, tableWrapWidth(wrapRef.current) - leadingFixedWidth)
+      const measuredSum = stableKeys.reduce((sum, key) => sum + (measured[key] ?? 0), 0)
+      const baseline =
+        container > 0 && (!allowOverflow || measuredSum < container)
+          ? fitTableColumnWidths(stableKeys, measured, container, stableMins)
+          : measured
+      const prevCustom = customRef.current
       const origin = baseline[column]
       const startX = event.clientX
       const handle = event.currentTarget
@@ -233,34 +262,57 @@ export function useResizableTableColumns({
             next[key] = baseline[key] - take
             remain -= take
           }
-          next[column] = origin + (delta - remain)
+          next[column] = allowOverflow ? desired : origin + (delta - remain)
         } else {
-          const shrink = Math.min(-delta, Math.max(0, origin - (limits[column] ?? 64)))
+          const maxShrinkByMin = Math.max(0, origin - (limits[column] ?? 64))
+          const maxShrinkByPartner = allowOverflow ? maxShrinkByMin : Math.max(0, COLUMN_MAX - baseline[partner])
+          const shrink = Math.min(-delta, maxShrinkByMin, maxShrinkByPartner)
           next[column] = origin - shrink
-          next[partner] = baseline[partner] + shrink
+          next[partner] = clampTableColumnWidth(baseline[partner] + shrink, limits[partner] ?? 64)
         }
         return next
       }
-      const move = (ev: PointerEvent) => setCustom(widthsAt(ev.clientX))
-      const end = (ev: PointerEvent) => {
+      const teardown = () => {
         resizeLock.current = false
-        const root = wrapRef.current
-        const fitted = root
-          ? fitTableColumnWidths(stableKeys, widthsAt(ev.clientX), tableWrapWidth(root), stableMins)
-          : widthsAt(ev.clientX)
-        setCustom(fitted)
-        writeTableColumnWidths(storageKey, fitted)
         handle.classList.remove("is-active")
         document.body.classList.remove("admin-node-col-resizing")
+        try {
+          if (handle.hasPointerCapture?.(event.pointerId)) {
+            handle.releasePointerCapture(event.pointerId)
+          }
+        } catch {
+          /* Ignore pointer release errors if handle detached or already released. */
+        }
         handle.removeEventListener("pointermove", move)
         handle.removeEventListener("pointerup", end)
-        handle.removeEventListener("pointercancel", end)
+        handle.removeEventListener("pointercancel", cancel)
+        if (cleanupResizeRef.current === cancel) {
+          cleanupResizeRef.current = null
+        }
       }
+      const move = (ev: PointerEvent) => setCustom(widthsAt(ev.clientX))
+      const cancel = () => {
+        teardown()
+        setCustom(prevCustom)
+      }
+      const end = (ev: PointerEvent) => {
+        teardown()
+        const root = wrapRef.current
+        const avail = root ? Math.max(0, tableWrapWidth(root) - leadingFixedWidth) : 0
+        const next = widthsAt(ev.clientX)
+        const nextSum = stableKeys.reduce((sum, key) => sum + (next[key] ?? 0), 0)
+        const fitted = avail > 0 && (!allowOverflow || nextSum < avail)
+          ? fitTableColumnWidths(stableKeys, next, avail, stableMins)
+          : next
+        setCustom(fitted)
+        writeTableColumnWidths(storageKey, fitted)
+      }
+      cleanupResizeRef.current = cancel
       handle.addEventListener("pointermove", move)
       handle.addEventListener("pointerup", end)
-      handle.addEventListener("pointercancel", end)
+      handle.addEventListener("pointercancel", cancel)
     },
-    [stableKeys, stableMins, storageKey],
+    [allowOverflow, enabled, leadingFixedWidth, stableKeys, stableMins, storageKey],
   )
 
   const reset = useCallback(() => {

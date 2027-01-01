@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  applyReorderedUserIDs,
+  formatTrafficMultiplier,
+  parseTrafficMultiplierInput,
+  remainingDaysInfo,
+  sortSubscriptionsByUsers,
+  sortUsersByOrder,
+} from "../src/pages/admin/nodemgt/userListHelpers.ts";
+
+test("sortUsersByOrder prioritizes positive sort_index then created_at", () => {
+  const rows = [
+    { id: "u3", sort_index: 0, created_at: "2026-01-01T00:00:00Z" },
+    { id: "u2", sort_index: 2, created_at: "2026-01-03T00:00:00Z" },
+    { id: "u1", sort_index: 1, created_at: "2026-01-02T00:00:00Z" },
+  ];
+  assert.deepEqual(
+    sortUsersByOrder(rows).map((r) => r.id),
+    ["u1", "u2", "u3"],
+  );
+});
+
+test("applyReorderedUserIDs and sortSubscriptionsByUsers keep subscription list synced", () => {
+  const users = [
+    { id: "u1", sort_index: 1, created_at: "2026-01-01T00:00:00Z" },
+    { id: "u2", sort_index: 2, created_at: "2026-01-02T00:00:00Z" },
+    { id: "u3", sort_index: 3, created_at: "2026-01-03T00:00:00Z" },
+  ];
+  const reordered = sortUsersByOrder(applyReorderedUserIDs(users, ["u3", "u1", "u2"]));
+  assert.deepEqual(
+    reordered.map((u) => u.id),
+    ["u3", "u1", "u2"],
+  );
+  const subs = [
+    { id: "s1", user_id: "u1", created_at: "2026-01-01T00:00:00Z" },
+    { id: "s2", user_id: "u2", created_at: "2026-01-02T00:00:00Z" },
+    { id: "s3", user_id: "u3", created_at: "2026-01-03T00:00:00Z" },
+  ];
+  assert.deepEqual(
+    sortSubscriptionsByUsers(subs, reordered).map((s) => s.user_id),
+    ["u3", "u1", "u2"],
+  );
+});
+
+test("traffic multiplier parsing and formatting supports 0x free, fractional, and bounds", () => {
+  assert.deepEqual(parseTrafficMultiplierInput(""), { ok: true, value: 1 });
+  assert.deepEqual(parseTrafficMultiplierInput("0"), { ok: true, value: 0 });
+  assert.deepEqual(parseTrafficMultiplierInput("0.5"), { ok: true, value: 0.5 });
+  assert.deepEqual(parseTrafficMultiplierInput(".5"), { ok: true, value: 0.5 });
+  assert.deepEqual(parseTrafficMultiplierInput("2.345"), { ok: true, value: 2.35 });
+  assert.deepEqual(parseTrafficMultiplierInput("0.004"), { ok: false });
+  assert.deepEqual(parseTrafficMultiplierInput("-0"), { ok: false });
+  assert.deepEqual(parseTrafficMultiplierInput("0x10"), { ok: false });
+  assert.deepEqual(parseTrafficMultiplierInput("-0.1"), { ok: false });
+  assert.deepEqual(parseTrafficMultiplierInput("101"), { ok: false });
+  assert.deepEqual(parseTrafficMultiplierInput("abc"), { ok: false });
+
+  assert.equal(formatTrafficMultiplier(undefined), "1x");
+  assert.equal(formatTrafficMultiplier(null), "1x");
+  assert.equal(formatTrafficMultiplier("   "), "1x");
+  assert.equal(formatTrafficMultiplier(false), "1x");
+  assert.equal(formatTrafficMultiplier(0), "0x");
+  assert.equal(formatTrafficMultiplier(0.5), "0.5x");
+  assert.equal(formatTrafficMultiplier(1), "1x");
+  assert.equal(formatTrafficMultiplier(2.5), "2.5x");
+});
+
+test("remainingDaysInfo classifies missing, expired, under one day, 1 day, and multi-day expiries", () => {
+  const now = Date.parse("2026-12-31T12:00:00Z");
+  assert.deepEqual(remainingDaysInfo(null, now), { kind: "none" });
+  assert.deepEqual(remainingDaysInfo("", now), { kind: "none" });
+  assert.deepEqual(remainingDaysInfo("2026-12-31T11:59:59Z", now), { kind: "expired" });
+  assert.deepEqual(remainingDaysInfo("2026-12-31T12:00:00Z", now), { kind: "expired" });
+  assert.deepEqual(remainingDaysInfo("2026-12-31T23:00:00Z", now), { kind: "less_than_one" });
+  assert.deepEqual(remainingDaysInfo("2027-01-01T12:00:00Z", now), { kind: "days", days: 1 });
+  assert.deepEqual(remainingDaysInfo("2027-01-02T11:59:59Z", now), { kind: "days", days: 1 });
+  assert.deepEqual(remainingDaysInfo("2027-01-03T12:00:00Z", now), { kind: "days", days: 3 });
+  assert.deepEqual(remainingDaysInfo("2027-01-03T12:00:01Z", now), { kind: "days", days: 3 });
+});

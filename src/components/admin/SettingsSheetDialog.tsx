@@ -174,6 +174,7 @@ export function SettingsSheetActions({
   onCancel,
   onConfirm,
   cancelLabel,
+  cancelDisabled,
   confirmLabel,
   confirmDisabled,
   confirmColor = "primary",
@@ -183,6 +184,7 @@ export function SettingsSheetActions({
   onCancel?: () => void;
   onConfirm?: () => void;
   cancelLabel?: ReactNode;
+  cancelDisabled?: boolean;
   confirmLabel?: ReactNode;
   confirmDisabled?: boolean;
   confirmColor?: "primary" | "error";
@@ -198,6 +200,7 @@ export function SettingsSheetActions({
           onClick={onCancel}
           variant="outlined"
           color="inherit"
+          disabled={cancelDisabled || loading}
           sx={sheetButtonSx}
         >
           {cancelLabel ?? t("common.cancel")}

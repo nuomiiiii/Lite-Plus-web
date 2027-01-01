@@ -197,4 +197,12 @@ test("登录接口英文错误映射到文案键，不直接展示原文", () =>
     "login.required",
   );
   assert.equal(localizeLoginError("Invalid credentials", (key) => key), "login.invalid_credentials");
+  assert.equal(
+    localizeLoginError("Passkey verification failed", (key) => key, "login.passkey_failed"),
+    "login.passkey_failed",
+  );
+  assert.equal(
+    localizeLoginError("Too many failed passkey attempts", (key) => key, "login.passkey_failed"),
+    "login.busy",
+  );
 });

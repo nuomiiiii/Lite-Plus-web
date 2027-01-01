@@ -38,6 +38,7 @@ const SETTING_LABEL: Record<string, string> = {
   o_auth_enabled: "settings.sso.enable",
   o_auth_provider: "settings.sso.provider",
   private_site: "settings.site.private_site",
+  remote_idle_timeout_minutes: "settings.general.remote_idle_timeout",
   script_domain: "settings.site.script_domain_label",
   send_ip_addr_to_guest: "settings.site.send_ip_addr_to_guest",
   session_ttl_seconds: "account.auto_logout",

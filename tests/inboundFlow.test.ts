@@ -104,11 +104,11 @@ test("overview edits per-node outbound dial stack for both cores", () => {
 });
 
 test("toggling outbound route or user keeps the row index instead of appending", () => {
-  assert.match(source, /const idx = rows\.findIndex\(\(item\) => str\(item\?\.id\) === id\)/);
+  assert.match(source, /const idx = rows\.findIndex\(\(item\) => str\(item\?\.id \|\| item\?\.node_uuid\) === id\)/);
   assert.match(source, /created_at: prev\.created_at \|\| row\.created_at/);
   assert.doesNotMatch(source, /\[\.\.\.rows\.filter\(\(item\) => str\(item\?\.id\) !== id\), row\]/);
   assert.match(source, /visibleOutbounds = outbounds\.filter[\s\S]*?\.sort\(byCreatedAt\)/);
-  assert.match(source, /visibleUsers = users\.filter[\s\S]*?\.sort\(byCreatedAt\)/);
+  assert.match(source, /orderedAllUsers[\s\S]*?sortUsersByOrder\(users\.filter\(\(row\) => !isRelayAccount\(row\)\)\)/);
 });
 
 test("save and delete patch the list before reload so a fetch failure cannot hide the change", () => {
@@ -158,8 +158,8 @@ test("forwarding chains use a nodemgt table and optional primary/backup form", (
   assert.match(source, /tab === "chains" \? \([\s\S]*key: "delivery"[\s\S]*chainDeliveryCmd\(row, delivery\)/);
   assert.match(source, /visibleOutbounds = outbounds\.filter\(\(row\) => !chainManaged\(row\)/);
   assert.match(source, /function isRelayAccount/);
-  assert.match(source, /visibleUsers = users\.filter\(\(row\) => !isRelayAccount\(row\)/);
-  assert.match(source, /visibleSubs = subs\.filter\(\(row\) => !isRelayAccount\(row\)/);
+  assert.match(source, /orderedAllUsers[\s\S]*?users\.filter\(\(row\) => !isRelayAccount\(row\)\)/);
+  assert.match(source, /nonRelaySubs[\s\S]*?subs\.filter\(\(row\) => !isRelayAccount\(row\)\)/);
   assert.match(source, /chainStrategyOf\(sheet\.form\.strategy\) === "failover" \? "nodemgt\.chain_primary" : "nodemgt\.chain_landings"/);
   assert.match(source, /chain_landings_single_help/);
   assert.doesNotMatch(source, /value: "", label: t\("nodemgt\.chain_landing_required"\)/);
@@ -206,4 +206,31 @@ test("route save toasts this operation not the latest node delivery", () => {
     toastSource,
     /rows\.find\(\(item\) => item\.operation_id === operationId\) \|\| rows\.find\(\(item\) => item\.node_uuid === nodeUUID\)/,
   );
+});
+
+test("moving a firewall-linked inbound across nodes requires firewall grant", async () => {
+  const { inboundNeedsFirewallGrant } = await import("../src/pages/admin/nodemgt/inboundToOutbound.ts");
+  const existing = {
+    node_uuid: "node-a",
+    firewall_linked: true,
+    enabled: true,
+    port: 443,
+    protocol: "vless",
+    stack: "dual",
+    transport: "tcp",
+  };
+  const sameNodeForm = {
+    node_uuid: "node-a",
+    firewall_allow: "true",
+    enabled: "true",
+    port: "443",
+    protocol: "vless",
+    stack: "dual",
+    transport: "tcp",
+  };
+  assert.equal(inboundNeedsFirewallGrant(sameNodeForm, existing, true, true), false);
+  assert.equal(inboundNeedsFirewallGrant({ ...sameNodeForm, node_uuid: "node-b" }, existing, true, true), true);
+  assert.equal(inboundNeedsFirewallGrant({ ...sameNodeForm, node_uuid: "node-b" }, existing, false, true), true);
+  assert.equal(inboundNeedsFirewallGrant({ ...sameNodeForm, node_uuid: "node-b", firewall_allow: "false" }, existing, true, true), true);
+  assert.equal(inboundNeedsFirewallGrant({ ...sameNodeForm, node_uuid: "node-b", firewall_allow: "false" }, existing, true, false), false);
 });

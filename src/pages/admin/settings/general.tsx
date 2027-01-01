@@ -29,6 +29,7 @@ export default function GeneralSettings() {
   const [geoip_testResult, setGeoipTestResult] = React.useState<string | null>(
     null
   );
+  const [geoipTestIp, setGeoipTestIp] = React.useState("");
 
   React.useEffect(() => {
     if (loading || window.location.hash !== "#remote-management") return;
@@ -98,6 +99,35 @@ export default function GeneralSettings() {
           setSettings((current) => ({
             ...current,
             allow_remote_management: checked,
+          }));
+        }}
+      />
+      <SettingCardShortTextInput
+        title={t("settings.general.remote_idle_timeout", "终端空闲保留时间（分钟）")}
+        description={t(
+          "settings.general.remote_idle_timeout_description",
+          "远程终端无操作后的自动断开时长，可设置 5 至 240 分钟，默认 30 分钟。",
+        )}
+        type="number"
+        min={5}
+        max={240}
+        step={1}
+        defaultValue={String(settings.remote_idle_timeout_minutes ?? 30)}
+        OnSave={async (data) => {
+          const minutes = Number(String(data ?? "").trim());
+          if (!Number.isInteger(minutes) || minutes < 5 || minutes > 240) {
+            toast.error(
+              t("settings.general.remote_idle_timeout_invalid", "请输入 5 至 240 之间的整数分钟数"),
+            );
+            throw new Error("Invalid remote idle timeout");
+          }
+          await updateSettingsWithToast(
+            { remote_idle_timeout_minutes: minutes },
+            t,
+          );
+          setSettings((current) => ({
+            ...current,
+            remote_idle_timeout_minutes: minutes,
           }));
         }}
       />
@@ -192,17 +222,17 @@ export default function GeneralSettings() {
         description={t("settings.geoip.test_description")}
       >
         <Flex className="w-full gap-2" direction="column">
-          <TextField.Root placeholder="1.1.1.1 or 2606:4700:4700::1111"></TextField.Root>
+          <TextField.Root
+            placeholder="1.1.1.1 or 2606:4700:4700::1111"
+            value={geoipTestIp}
+            onChange={(event) => setGeoipTestIp(event.target.value)}
+          />
           <div>
             <Button
               variant="solid"
               onClick={async () => {
-                const ip = (
-                  document.querySelector(
-                    "input[placeholder]"
-                  ) as HTMLInputElement
-                ).value;
-                const result = await fetch(`/api/admin/test/geoip?ip=${ip}`);
+                const ip = geoipTestIp.trim();
+                const result = await fetch(`/api/admin/test/geoip?ip=${encodeURIComponent(ip)}`);
                 const data = await result.json();
                 setGeoipTestResult(
                   JSON.stringify(data.data, null, 2) || t("common.no_results")
