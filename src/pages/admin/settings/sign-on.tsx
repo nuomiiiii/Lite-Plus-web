@@ -16,6 +16,7 @@ import Stack from "@mui/material/Stack";
 import { renderProviderInputs } from "@/utils/renderProviders";
 import { toast } from "sonner";
 import { AdminSectionTitle } from "@/components/admin/AdminPageTitle";
+import { createRandomSecret } from "@/utils/randomId";
 
 export default function SignOnSettings({
   embedded = false,
@@ -213,15 +214,8 @@ const ApiCard = () => {
   const { t } = useTranslation();
   const [apiValues, setApiValues] = React.useState<string>(settings?.api_key || "" );
 
-  // 生成32位随机字符串
-  const generateRandomString = () => {
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    let result = 'lite-';
-    for (let i = 0; i < 32; i++) {
-      result += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
-    return result;
-  };
+  // 生成32位加密安全随机字符串
+  const generateRandomString = () => `lite-${createRandomSecret(32)}`;
 
   // 处理生成按钮点击
   const handleGenerateApiKey = () => {

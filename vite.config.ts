@@ -105,9 +105,9 @@ export default defineConfig(({ mode }) => {
         registerType: "autoUpdate",
         includeManifestIcons: false,
         manifest: {
-          name: "轻量.Lite",
+          name: "Lite",
           short_name: "Lite",
-          description: "轻量.Lite丨更适合MJJ的养老探针",
+          description: "Lite丨更适合MJJ的养老探针",
           theme_color: "#2563eb",
           background_color: "#ffffff",
           display: "standalone",

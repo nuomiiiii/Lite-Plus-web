@@ -2,7 +2,9 @@ import Box from "@mui/material/Box";
 
 import { LITE_BLUE, LITE_NAME } from "@/theme/brand";
 
-const [, wordmark] = LITE_NAME.split(".");
+const wordmark = LITE_NAME.includes(".")
+  ? LITE_NAME.split(".").pop() || LITE_NAME
+  : LITE_NAME;
 
 export default function SidebarBrand({
   mini,

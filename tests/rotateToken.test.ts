@@ -34,8 +34,7 @@ test("reset token action sits immediately before delete", () => {
 test("rotate token uses the existing sensitive API and 2FA header", () => {
   assert.match(tokenSource, /\/api\/admin\/client\/token\/rotate/);
   assert.match(tokenSource, /method: "POST"/);
-  assert.match(tokenSource, /passkeyBody\(options, \{ uuid \}\)/);
-  assert.match(tokenSource, /X-2FA-Code/);
+  assert.match(tokenSource, /buildSensitive2FARequestInit\(options,\s*\{\s*extraBody: \{ uuid \}/s);
   assert.match(tokenSource, /cache: "no-store"/);
   assert.match(rotateSource, /rotateClientToken\(node\.uuid/);
   assert.match(rotateSource, /isClientTokenTwoFactorRequired/);

@@ -1,7 +1,7 @@
 {
-  "name": "轻量.Lite",
+  "name": "Lite",
   "short_name": "Lite",
-  "description": "轻量.Lite丨更适合MJJ的养老探针",
+  "description": "Lite丨更适合MJJ的养老探针",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#ffffff",

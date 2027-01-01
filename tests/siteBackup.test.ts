@@ -81,8 +81,11 @@ test("global pagination is wired into shared and server-backed admin lists", () 
 });
 
 test("full and configuration exports download through authenticated requests", () => {
-  assert.match(source, /downloadBackup\("full"\)/);
-  assert.match(source, /downloadBackup\("config"\)/);
+  assert.match(source, /startDownload\("full"\)/);
+  assert.match(source, /startDownload\("config"\)/);
+  assert.match(source, /await downloadBackup\(scope\)/);
+  assert.match(source, /buildSensitive2FARequestInit/);
+  assert.match(source, /confirmAdminPasskey/);
   assert.match(source, /response\.blob\(\)/);
   assert.match(source, /anchor\.download = filename/);
   assert.doesNotMatch(source, /window\.open\("\/api\/admin\/download\/backup/);
@@ -134,5 +137,24 @@ test("favicon upload refreshes the current icon link", () => {
   assert.match(source, /pathname.endsWith\("\/favicon.ico"\)/);
   assert.doesNotMatch(source, /pathname.endsWith\("\/favicon.png"\)/);
   assert.doesNotMatch(source, /pathname.endsWith\("\/apple-touch-icon.png"\)/);
+});
+
+test("backup panel guards async races, skips preparing flash during 2FA, and surfaces post-auth errors", () => {
+  const backup = source.slice(source.indexOf("function BackupPanel"));
+  assert.match(backup, /opIdRef = useRef\(0\)/);
+  assert.match(backup, /isCurrentOp\(opId\)/);
+  assert.match(backup, /state\.stage === "preparing" && \(auth \|\| modeRef\.current === "verify_backup"\)/);
+  assert.match(backup, /if \(authPassed\)/);
+  assert.match(backup, /localizeSensitive2FAError/);
+  assert.match(backup, /formatPasskeyCeremonyError\(/);
+  assert.doesNotMatch(backup, /passkeyUnavailableMessage\(/);
+  assert.match(backup, /TWO_FACTOR_OR_RECOVERY_INPUT_PROPS/);
+  assert.match(backup, /autoComplete="one-time-code"/);
+  assert.match(backup, /usePasskeyAvailable/);
+  assert.match(
+    backup,
+    /disabled=\{Boolean\(downloading\)\}\s+onClick=\{\(\) => setMode\("restore"\)\}/,
+  );
+  assert.match(backup, /opIdRef\.current \+= 1;\s*setDownloading\(""\);/);
 });
 

@@ -64,7 +64,7 @@ test("MCP authorization dialog offers a passkey button", () => {
   assert.match(source, /confirmAdminPasskey/);
   assert.match(source, /mcp\.authorize_passkey/);
   assert.match(source, /approveRequest\(true\)/);
-  assert.match(source, /\/api\/admin\/account\/passkeys/);
+  assert.match(source, /usePasskeyAvailable/);
   assert.equal((source.match(/mcp\.authorize_passkey/g) || []).length, 1);
   assert.equal((source.match(/login\.passkey/g) || []).length, 0);
   assert.equal((source.match(/approveRequest\(true\)/g) || []).length, 1);

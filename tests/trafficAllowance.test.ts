@@ -6,6 +6,7 @@ import test from "node:test";
 import { getRegionCode } from "../src/utils/regionHelper.ts";
 
 const editSource = readFileSync(path.resolve("src/pages/admin/index.tsx"), "utf8");
+const nodeDetailSource = readFileSync(path.resolve("src/pages/admin/NodeDetailPage.tsx"), "utf8");
 const adminNodesSource = readFileSync(
   path.resolve("src/contexts/NodeDetailsContext.tsx"),
   "utf8",
@@ -16,7 +17,7 @@ const selectSource = readFileSync(
 );
 
 test("reset traffic requires a billing reset day and shows the effective quota", () => {
-  assert.match(editSource, /trafficResetAllowance > 0 && \(trafficResetDay < 1 \|\| trafficResetDay > 31\)/);
+  assert.match(editSource, /nextResetAllowance > 0 && \(trafficResetDay < 1 \|\| trafficResetDay > 31\)/);
   assert.match(editSource, /trafficEffectiveFormula/);
   assert.match(editSource, /trafficResetReportNotice/);
   assert.match(editSource, /payload\.traffic_reset_day = trafficResetDay/);
@@ -24,12 +25,19 @@ test("reset traffic requires a billing reset day and shows the effective quota",
     editSource,
     /if \(trafficResetDay !== \(node\.traffic_reset_day \?\? 0\)\)/,
   );
-  assert.match(editSource, /trafficResetAllowance !== \(node\.traffic_reset_allowance \?\? 0\)/);
+  assert.match(editSource, /nextResetAllowance !== \(node\.traffic_reset_allowance \?\? 0\)/);
   assert.match(editSource, /aria-label=\{t\("admin\.nodeEdit\.trafficResetDate"/);
   assert.match(editSource, /admin\.nodeEdit\.trafficResetTime/);
   assert.match(editSource, /aria-label=\{t\("admin\.nodeEdit\.trafficResetTimezone"\)\}/);
   assert.match(editSource, /aria-label=\{t\("admin\.nodeEdit\.trafficResetAllowance"\)\}/);
   assert.match(editSource, /isNegativeByteInput\(trafficResetAllowanceInput\)/);
+  assert.match(editSource, /isNegativeByteInput\(trafficLimitInput\)/);
+  assert.match(editSource, /setTrafficLimitInput\(formatTrafficLimitBytes\(limit\)\)/);
+  assert.match(editSource, /setTrafficResetAllowanceInput\(formatTrafficLimitBytes\(allowance\)\)/);
+  assert.match(nodeDetailSource, /setAllowance\(formatTrafficLimitBytes\(node\.traffic_reset_allowance \?\? 0\)\)/);
+  assert.match(nodeDetailSource, /const parsedAllowance = parseTrafficLimitBytes\(allowance\)/);
+  assert.match(editSource, /const parsedTrafficLimit = parseTrafficLimitBytes\(trafficLimitInput\)/);
+  assert.match(editSource, /const parsedResetAllowance = parseTrafficLimitBytes\(trafficResetAllowanceInput\)/);
   assert.match(editSource, /isNegativeByteInput\(raw\)/);
   assert.match(editSource, /km-traffic-reset-clock-row/);
   assert.match(editSource, /space-y-2 pb-3 pt-2/);
@@ -57,6 +65,8 @@ test("every admin language explains reset quota behavior", () => {
     assert.ok(nodeEdit.trafficResetDayRequired, locale);
     assert.ok(nodeEdit.trafficEffectiveFormula, locale);
     assert.ok(nodeEdit.trafficResetReportNotice, locale);
+    assert.match(nodeEdit.trafficLimit_description, /0 GB/, locale);
+    assert.doesNotMatch(nodeEdit.trafficLimit_description, /0 B/, locale);
     assert.equal(nodeEdit.trafficResetType, undefined, locale);
   }
   const zhCN = JSON.parse(

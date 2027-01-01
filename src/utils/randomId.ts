@@ -19,3 +19,26 @@ export function createRandomId(): string {
   const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
+
+const DEFAULT_SECRET_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/** Cryptographically secure random token with rejection sampling to avoid modulo bias. */
+export function createRandomSecret(length: number, alphabet = DEFAULT_SECRET_ALPHABET): string {
+  const cryptoObject = globalThis.crypto;
+  if (typeof cryptoObject?.getRandomValues !== "function") {
+    throw new Error("Cryptographically secure random generator is unavailable");
+  }
+  const alphabetLength = alphabet.length;
+  const maxValidByte = Math.floor(256 / alphabetLength) * alphabetLength;
+  const buffer = new Uint8Array(Math.max(length * 2, 32));
+  let result = "";
+  while (result.length < length) {
+    cryptoObject.getRandomValues(buffer);
+    for (let i = 0; i < buffer.length && result.length < length; i += 1) {
+      if (buffer[i] < maxValidByte) {
+        result += alphabet[buffer[i] % alphabetLength];
+      }
+    }
+  }
+  return result;
+}

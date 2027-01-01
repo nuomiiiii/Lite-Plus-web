@@ -17,6 +17,8 @@ export function isWindowsHelloPasskey(aaguid?: string) {
 
 let accountPasskeysSnapshot: AccountPasskeySummary[] | null = null;
 let accountPasskeysPending: Promise<AccountPasskeySummary[]> | null = null;
+let snapshotVersion = 0;
+let snapshotCommitVersion = 0;
 
 export function readPasskeyList(body: unknown): AccountPasskeySummary[] {
   if (Array.isArray(body)) return body;
@@ -30,28 +32,69 @@ export function getAccountPasskeySnapshot(): AccountPasskeySummary[] | null {
   return accountPasskeysSnapshot;
 }
 
+export function clearAccountPasskeysSnapshot(): void {
+  snapshotVersion += 1;
+  snapshotCommitVersion = snapshotVersion;
+  accountPasskeysSnapshot = null;
+  accountPasskeysPending = null;
+}
+
 export function rememberAccountPasskeys(
   items: AccountPasskeySummary[],
 ): AccountPasskeySummary[] {
   const list = Array.isArray(items) ? items : [];
+  snapshotVersion += 1;
+  snapshotCommitVersion = snapshotVersion;
   accountPasskeysSnapshot = list;
+  accountPasskeysPending = null;
   return list;
 }
 
-async function fetchAccountPasskeys(): Promise<AccountPasskeySummary[]> {
-  const response = await fetch("/api/admin/account/passkeys", { cache: "no-store" });
+async function fetchAccountPasskeys(version: number): Promise<AccountPasskeySummary[]> {
+  const response = await fetch("/api/admin/account/passkeys", {
+    credentials: "same-origin",
+    cache: "no-store",
+  });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return rememberAccountPasskeys(readPasskeyList(await response.json()));
+  const list = readPasskeyList(await response.json());
+  if (version === snapshotVersion) {
+    accountPasskeysSnapshot = list;
+    snapshotCommitVersion = version;
+    return list;
+  }
+  while (true) {
+    if (snapshotCommitVersion > version) {
+      return accountPasskeysSnapshot !== null
+        ? accountPasskeysSnapshot
+        : (accountPasskeysPending ?? []);
+    }
+    const pending = accountPasskeysPending;
+    if (!pending) {
+      accountPasskeysSnapshot = list;
+      snapshotCommitVersion = version;
+      return list;
+    }
+    try {
+      return await pending;
+    } catch {
+      if (accountPasskeysPending === pending) {
+        accountPasskeysPending = null;
+      }
+    }
+  }
 }
 
 export async function prefetchAccountPasskeys(
   force = false,
 ): Promise<AccountPasskeySummary[]> {
   if (!force && accountPasskeysSnapshot) return accountPasskeysSnapshot;
-  if (!accountPasskeysPending) {
-    accountPasskeysPending = fetchAccountPasskeys().finally(() => {
+  if (!force && accountPasskeysPending) return accountPasskeysPending;
+  const version = ++snapshotVersion;
+  const request = fetchAccountPasskeys(version).finally(() => {
+    if (accountPasskeysPending === request) {
       accountPasskeysPending = null;
-    });
-  }
-  return accountPasskeysPending;
+    }
+  });
+  accountPasskeysPending = request;
+  return request;
 }

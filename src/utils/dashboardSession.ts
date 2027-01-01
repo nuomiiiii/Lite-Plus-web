@@ -16,7 +16,7 @@ export type DashboardSessionStorage = Pick<Storage, "getItem" | "setItem" | "rem
 
 export const DASHBOARD_SESSION_MAX_AGE_MS = 10 * 60 * 1000;
 
-function activeSessionStorage(): DashboardSessionStorage | null {
+function activeSessionStorage(): Storage | null {
   if (typeof window === "undefined") return null;
   try {
     return window.sessionStorage;
@@ -27,10 +27,6 @@ function activeSessionStorage(): DashboardSessionStorage | null {
 
 function storageKey(kind: DashboardSessionKind, accountKey: string): string {
   return `lite:admin-dashboard:v1:${encodeURIComponent(accountKey || "authenticated")}:${kind}`;
-}
-
-function legacyStorageKey(kind: DashboardSessionKind, accountKey: string): string {
-  return `komari:admin-dashboard:v1:${encodeURIComponent(accountKey || "authenticated")}:${kind}`;
 }
 
 export function readDashboardSession<T>(
@@ -46,9 +42,8 @@ export function readDashboardSession<T>(
   const storage = options?.storage === undefined ? activeSessionStorage() : options.storage;
   if (!storage) return null;
   const key = storageKey(kind, accountKey);
-  const legacyKey = legacyStorageKey(kind, accountKey);
   try {
-    const raw = storage.getItem(key) ?? storage.getItem(legacyKey);
+    const raw = storage.getItem(key);
     if (!raw) return null;
     const record = JSON.parse(raw) as Partial<DashboardSessionRecord<T>>;
     const now = options?.now ?? Date.now();
@@ -62,13 +57,11 @@ export function readDashboardSession<T>(
       || !("data" in record)
     ) {
       storage.removeItem(key);
-      storage.removeItem(legacyKey);
       return null;
     }
     return record.data as T;
   } catch {
     storage.removeItem(key);
-    storage.removeItem(legacyKey);
     return null;
   }
 }
@@ -88,8 +81,34 @@ export function writeDashboardSession<T>(
       savedAt: options?.now ?? Date.now(),
       data,
     } satisfies DashboardSessionRecord<T>));
-    storage.removeItem(legacyStorageKey(kind, accountKey));
   } catch {
     // A full or disabled session store must not block dashboard rendering.
+  }
+}
+
+export function clearDashboardSession(
+  kinds: readonly DashboardSessionKind[] = ["summary", "charts"],
+  options?: { storage?: Storage | null },
+): void {
+  const storage = options?.storage === undefined ? activeSessionStorage() : options.storage;
+  if (!storage || kinds.length === 0) return;
+  const suffixes = kinds.map((kind) => `:${kind}`);
+  try {
+    const keysToRemove: string[] = [];
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index);
+      if (!key) continue;
+      if (
+        key.startsWith("lite:admin-dashboard:v1:") &&
+        suffixes.some((suffix) => key.endsWith(suffix))
+      ) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      storage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments.
   }
 }

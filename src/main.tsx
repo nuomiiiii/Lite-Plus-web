@@ -29,7 +29,6 @@ import {
   getIdleAdminWarmupTargets,
   scheduleIdleAdminWarmup,
 } from "./utils/adminPreload";
-import { prefetchAdminDashboard } from "./utils/dashboardPrefetch";
 import MuiAppProvider from "./theme/MuiAppProvider";
 import { applyAppearanceChrome } from "./theme/appearanceChrome";
 import { clientCookieSuffix, isSafeTempKey } from "./utils/security";
@@ -50,7 +49,9 @@ const AdminRoutePreloader = () => {
     const accountKey = account.uuid || account.username || "authenticated";
     const pathname = window.location.pathname.replace(/\/$/, "") || "/";
     if (pathname === "/admin") {
-      void prefetchAdminDashboard(accountKey).catch(() => undefined);
+      void import("./utils/dashboardPrefetch")
+        .then((mod) => mod.prefetchAdminDashboard(accountKey))
+        .catch(() => undefined);
       void preloadAdminRoute("/admin/settings/dashboard").catch(() => undefined);
     }
     const connection = (
@@ -108,13 +109,10 @@ const App = () => {
 	const isAdminRoute = currentPath === "/admin" || currentPath.startsWith("/admin/");
 	const isRemoteRoute = currentPath === "/terminal" || currentPath.startsWith("/terminal/");
 	const usePlainThemeRoot = isAdminRoute || isRemoteRoute;
-	const isUpgradeRoute =
-		currentPath === "/admin/update/1.2.7" ||
-		currentPath === "/admin/update/storage-v4";
+	const isUpgradeRoute = currentPath === "/admin/update/storage-v4";
 	const isRestrictedGuideRoute =
 		isUpgradeRoute ||
-		currentPath === "/install" ||
-		currentPath === "/database-recovery";
+		currentPath === "/install";
 	if (isAdminRoute) {
 		preloadAdminEntry(currentPath);
 	}

@@ -1,4 +1,8 @@
 import {
+  buildSensitive2FARequestInit,
+  type Sensitive2FAAuth,
+} from "./twoFactorInput.ts";
+import {
   UPLOAD_FINAL_PROGRESS_VISIBLE_MS,
   createFailedUploadState,
   createMergingUploadState,
@@ -24,10 +28,16 @@ type UploadInit = {
   chunks: number;
 };
 
+export type ArchiveUploadAuth = Pick<
+  Sensitive2FAAuth,
+  "twoFactorCode" | "ceremony_id" | "credential"
+>;
+
 export type ArchiveUploadOptions = {
   basePath: string;
   purpose: ArchiveUploadPurpose;
   file: File;
+  auth?: ArchiveUploadAuth;
   signal?: AbortSignal;
   onProgress?: (progress: number) => void;
   onStateChange?: (state: UploadProgressState) => void;
@@ -65,10 +75,11 @@ async function requestJSON<T>(
   path: string,
   body: unknown,
   signal?: AbortSignal,
+  extraHeaders?: Record<string, string>,
 ): Promise<APIResponse<T>> {
   const response = await fetch(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...extraHeaders },
     body: JSON.stringify(body),
     cache: "no-store",
     signal,
@@ -350,6 +361,7 @@ export async function uploadArchive({
   basePath,
   purpose,
   file,
+  auth,
   signal,
   onProgress,
   onStateChange,
@@ -366,10 +378,14 @@ export async function uploadArchive({
   let currentState = createPreparingUploadState(file.size);
   emitUploadState(currentState, onStateChange, onProgress);
   try {
+    const initRequest = buildSensitive2FARequestInit(auth, {
+      extraBody: { purpose, filename: file.name, size: file.size },
+    });
     const init = await requestJSON<UploadInit>(
       `${basePath}/init`,
-      { purpose, filename: file.name, size: file.size },
+      initRequest.bodyObject,
       signal,
+      initRequest.headers,
     );
     uploadID = init.data?.upload_id || "";
     const chunkSize = init.data?.chunk_size || 0;

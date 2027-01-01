@@ -155,6 +155,10 @@ export function serializeCredential(credential: PublicKeyCredential) {
   };
 }
 
+export function isIpHost(host: string): boolean {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":");
+}
+
 export function passkeyUnavailableMessage(reason: unknown, fallback: string) {
   if (reason && typeof reason === "object" && "name" in reason) {
     const name = String((reason as DOMException).name);

@@ -54,7 +54,7 @@ test("install dialog fetches the stored token on demand", () => {
   assert.doesNotMatch(installDialogSource, /node\.token/);
   assert.doesNotMatch(installDialogSource, /useQuery|localStorage|sessionStorage/);
   assert.match(tokenSource, /cache: "no-store"/);
-  assert.match(tokenSource, /X-2FA-Code/);
+  assert.match(tokenSource, /buildSensitive2FARequestInit/);
   assert.match(tokenSource, /isClientTokenTwoFactorInvalid/);
   assert.match(tokenSource, /omitClientTokenFromNode/);
   assert.doesNotMatch(tokenSource, /localStorage|sessionStorage|useQuery/);
@@ -127,11 +127,11 @@ test("online config tab does not fetch the node token", () => {
   assert.match(installDialogSource, /saveAndDispatch/);
 });
 
-test("deploy command 2FA uses dedicated identity keys and six digits", () => {
+test("deploy command 2FA uses dedicated identity keys and accepts OTP or recovery codes", () => {
   assert.match(identityAuthSource, /identityAuthTitle/);
   assert.match(identityAuthSource, /identityAuthDescription/);
   assert.match(identityAuthSource, /identityAuthInput/);
-  assert.match(identityAuthSource, /otpInput\.length !== 6/);
+  assert.match(identityAuthSource, /otpInput\.trim\(\)\.length < 6/);
   assert.match(identityAuthSource, /login\.passkey/);
   assert.match(installDialogSource, /cancelDeployTwoFactor/);
   assert.match(installDialogSource, /setDialogTab\("online"\)/);

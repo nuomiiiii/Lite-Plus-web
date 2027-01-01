@@ -96,3 +96,17 @@ test("incomplete first-day history still loads snapshot and allows save", () => 
   assert.match(calibrationSource, /setReason\(""\)/);
   assert.match(calibrationSource, /toast\.success\(t\("admin\.nodeTable\.trafficCalibration\.saved"\)\)/);
 });
+
+test("calibration dialog uses strict parser, shorthand unit autocomplete, and clears stale caches after save", () => {
+  const calibrationSource = source.slice(
+    source.indexOf("function TrafficCalibrationButton"),
+    source.indexOf("function DeleteButton"),
+  );
+  assert.doesNotMatch(source, /function parseTrafficInput/);
+  assert.match(calibrationSource, /parseTrafficCalibrationInput/);
+  assert.doesNotMatch(calibrationSource, /stringToBytes/);
+  assert.match(calibrationSource, /autocompleteByteUnitInput/);
+  assert.match(calibrationSource, /normalizeByteUnitShorthand/);
+  assert.match(calibrationSource, /invalidateDashboardTrafficCaches\(\)/);
+  assert.match(calibrationSource, /clearAdminNodeLiveDataCache\(\)/);
+});

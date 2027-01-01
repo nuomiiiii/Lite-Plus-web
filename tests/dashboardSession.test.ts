@@ -50,6 +50,12 @@ test("dashboard view snapshots keep only the scroll position and module anchor",
   );
 });
 
+test("dashboard session snapshots use only the lite namespace", () => {
+  const sessionSource = readFileSync("src/utils/dashboardSession.ts", "utf8");
+  assert.match(sessionSource, /lite:admin-dashboard:v1:/);
+  assert.doesNotMatch(sessionSource, /komari:admin-dashboard:v1:/);
+});
+
 test("dashboard restores the clicked module after layout stabilization without scroll listeners", () => {
   const source = readFileSync("src/pages/admin/dashboard.tsx", "utf8");
   assert.match(source, /data-dashboard-module=/);

@@ -233,7 +233,7 @@ test("remote terminal stdin is disabled until the session is ready and after it 
 });
 
 test("remote sessions create terminals through a page-bound rotating grant", () => {
-  assert.match(terminalSource, /createSession\(node\.uuid, abortController\.signal\)/);
+  assert.match(terminalSource, /createSession\(node\.uuid, abortController\.signal(?:, startDir)?\)/);
   assert.doesNotMatch(terminalSource, /2fa_code/);
   assert.doesNotMatch(terminalSource, /otpCode/);
 });

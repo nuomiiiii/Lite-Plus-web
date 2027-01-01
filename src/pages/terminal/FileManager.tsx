@@ -5,8 +5,11 @@ import {
   useMemo,
   useRef,
   useState,
+  type InputHTMLAttributes,
 } from "react";
 import {
+  ArrowLeft,
+  ArrowRight,
   ArrowUp,
   ClipboardPaste,
   Copy,
@@ -15,10 +18,12 @@ import {
   FilePlus2,
   Folder,
   FolderPlus,
+  Info,
   LockKeyhole,
   Pencil,
   Plus,
   RefreshCw,
+  Terminal as TerminalIcon,
   Trash2,
   Upload,
   MoreHorizontal,
@@ -48,12 +53,14 @@ import { formatBytes } from "@/utils/unitHelper";
 import { encodeUploadFrame, parseDownloadFrame } from "@/utils/fileTransferFrame";
 import { createSha256, sha256File } from "@/utils/sha256";
 import { createRandomId } from "@/utils/randomId";
+import { writeClipboardText } from "@/utils/clipboard";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { getAdminMenuProps } from "@/components/admin/adminMenu";
 import { remoteConfirmDialogProps } from "./remoteChrome";
 import {
   fileRootChoices,
+  hasControlChar,
   selectedRootValue,
 } from "./fileManagerPath";
 
@@ -128,6 +135,8 @@ type Props = {
   send: (message: Record<string, unknown>) => boolean;
   sendBinary: (payload: Uint8Array) => boolean;
   connected: boolean;
+  dragToken?: string;
+  onOpenTerminalInDir?: (dir: string) => void;
 };
 
 const requestTimeout = 30_000;
@@ -136,6 +145,8 @@ const legacyUploadChunkSize = 256 * 1024;
 const fastUploadChunkSize = 1024 * 1024;
 const fastUploadWindow = 4;
 const fastFileTransferVersion = 2;
+const maxUploadFolderDepth = 32;
+const maxUploadFileCount = 1000;
 
 function joinRemotePath(base: string, name: string, separator: string) {
   if (!base) return name;
@@ -189,7 +200,30 @@ function nextCopyName(entry: FileEntry, reservedNames: Set<string>, t: TFunction
   return `${stem}${t("terminal.files.copy_suffix_fallback")}${Date.now()}${extension}`;
 }
 
-const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, connected }, ref) => {
+function sanitizeRelativeUploadParts(relPath: string): string[] | null {
+  if (!relPath) return [];
+  const rawParts = relPath.split("/");
+  if (rawParts.length > maxUploadFolderDepth + 1) return null;
+  const safeParts: string[] = [];
+  for (const part of rawParts) {
+    if (!part || part === "." || part === "..") return null;
+    if (part.includes("\\") || hasControlChar(part) || /^[a-zA-Z]:/.test(part)) {
+      return null;
+    }
+    safeParts.push(part);
+  }
+  return safeParts;
+}
+
+function isSafeUploadFileName(name: string): boolean {
+  if (!name || name === "." || name === "..") return false;
+  if (name.includes("/") || name.includes("\\") || hasControlChar(name) || /^[a-zA-Z]:/.test(name)) {
+    return false;
+  }
+  return true;
+}
+
+const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, connected, dragToken, onOpenTerminalInDir }, ref) => {
   const { t } = useTranslation();
   const pending = useRef(new Map<string, PendingRequest>());
   const downloads = useRef(new Map<string, DownloadState>());
@@ -199,6 +233,10 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
   const [currentPath, setCurrentPath] = useState("");
   const [parentPath, setParentPath] = useState("");
   const [pathInput, setPathInput] = useState("");
+  const [historyState, setHistoryState] = useState<{ items: string[]; index: number }>({
+    items: [],
+    index: -1,
+  });
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
@@ -208,6 +246,7 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
   const [createName, setCreateName] = useState("");
   const [renameEntry, setRenameEntry] = useState<FileEntry | null>(null);
   const [renameName, setRenameName] = useState("");
+  const [propertiesEntry, setPropertiesEntry] = useState<FileEntry | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [transferLabel, setTransferLabel] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -219,6 +258,7 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
   const [moreMenuAnchor, setMoreMenuAnchor] = useState<HTMLElement | null>(null);
   const [selectionBox, setSelectionBox] = useState<SelectionBoxState | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const tableWrapRef = useRef<HTMLDivElement>(null);
   const dragDepth = useRef(0);
   const lastDirectoryClick = useRef<{ path: string; time: number } | null>(null);
@@ -226,6 +266,7 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
   const selectionDrag = useRef<SelectionDragState | null>(null);
   const suppressClick = useRef(false);
   const uploadCancelled = useRef(false);
+  const uploadingRef = useRef(false);
   const activeUploadId = useRef("");
   const fastTransfer = useRef(false);
 
@@ -256,7 +297,10 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
     return waiter;
   };
 
-  const load = async (path = currentPath) => {
+  const load = async (
+    path = currentPath,
+    historyAction: { mode: "push" } | { mode: "replace" } | { mode: "jump"; index: number } | { mode: "none" } = { mode: "push" },
+  ) => {
     if (!path) return;
     setLoading(true);
     try {
@@ -269,11 +313,43 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
       setSelected(new Set());
       selectionAnchor.current = null;
       setContextMenu(null);
+      if (data.path) {
+        if (historyAction.mode === "replace") {
+          setHistoryState({ items: [data.path], index: 0 });
+        } else if (historyAction.mode === "jump") {
+          setHistoryState((prev) => {
+            const idx = Math.max(0, Math.min(historyAction.index, prev.items.length - 1));
+            return { items: prev.items, index: idx };
+          });
+        } else if (historyAction.mode === "push") {
+          setHistoryState((prev) => {
+            const base = prev.index >= 0 ? prev.items.slice(0, prev.index + 1) : [];
+            if (base[base.length - 1] === data.path) return { items: base, index: base.length - 1 };
+            const next = [...base, data.path];
+            return { items: next, index: next.length - 1 };
+          });
+        }
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("terminal.files.list_failed"));
     } finally {
       setLoading(false);
     }
+  };
+
+  const canGoBack = historyState.index > 0;
+  const canGoForward = historyState.index >= 0 && historyState.index < historyState.items.length - 1;
+
+  const goBack = () => {
+    if (!canGoBack) return;
+    const nextIndex = historyState.index - 1;
+    void load(historyState.items[nextIndex], { mode: "jump", index: nextIndex });
+  };
+
+  const goForward = () => {
+    if (!canGoForward) return;
+    const nextIndex = historyState.index + 1;
+    void load(historyState.items[nextIndex], { mode: "jump", index: nextIndex });
   };
 
   useImperativeHandle(ref, () => ({
@@ -358,10 +434,11 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
       setRoots(nextRoots);
       setHomePath(nextHome);
       setSeparator(nextSeparator || "/");
-      void load(nextHome);
+      setHistoryState({ items: [], index: -1 });
+      void load(nextHome, { mode: "replace" });
     },
     refresh() {
-      void load();
+      void load(undefined, { mode: "none" });
     },
   }));
 
@@ -505,10 +582,10 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
         });
         copied += 1;
       }
-      await load();
+      await load(undefined, { mode: "none" });
       toast.success(t("terminal.files.paste_done", { count: copied }));
     } catch (error) {
-      if (copied > 0) await load();
+      if (copied > 0) await load(undefined, { mode: "none" });
       toast.error(error instanceof Error ? error.message : t("terminal.files.paste_failed"));
     } finally {
       setTransferLabel("");
@@ -523,7 +600,7 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
       });
       setCreateKind(null);
       setCreateName("");
-      await load();
+      await load(undefined, { mode: "none" });
       toast.success(createKind === "folder" ? t("terminal.files.created_folder") : t("terminal.files.created_file"));
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("terminal.files.create_failed"));
@@ -538,7 +615,7 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
         destination: joinRemotePath(currentPath, renameName.trim(), separator),
       });
       setRenameEntry(null);
-      await load();
+      await load(undefined, { mode: "none" });
       toast.success(t("terminal.files.rename_done"));
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("terminal.files.rename_failed"));
@@ -551,7 +628,7 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
         await request("file.delete", { path: entry.path, recursive: entry.directory });
       }
       setDeleteOpen(false);
-      await load();
+      await load(undefined, { mode: "none" });
       toast.success(t("terminal.files.delete_done"));
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("terminal.files.delete_failed"));
@@ -640,81 +717,161 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
   };
 
   const uploadFiles = async (files: File[], allowOverwrite: boolean) => {
-    if (!files.length) return;
+    if (!files.length || uploadingRef.current) return;
+    uploadingRef.current = true;
     uploadCancelled.current = false;
     setUploading(true);
+    const createdDirs = new Set<string>();
+    const isMulti = files.length > 1;
+    let okCount = 0;
+    let failCount = 0;
+    let firstError = "";
     try {
       for (const file of files) {
         if (uploadCancelled.current) break;
-        setTransferLabel(t("terminal.files.upload_progress", { name: file.name, percent: 0 }));
-        const start = await request("file.upload.start", {
-          path: joinRemotePath(currentPath, file.name, separator),
-          size: file.size,
-          overwrite: allowOverwrite,
-        });
-        if (uploadCancelled.current) {
-          if (start?.upload_id) {
-            await request("file.upload.cancel", { upload_id: start.upload_id }).catch(() => undefined);
+        try {
+          const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || "";
+          const relParts = sanitizeRelativeUploadParts(relPath);
+          if (relParts === null) {
+            throw new Error(t("terminal.files.upload_failed"));
           }
-          break;
-        }
-        const uploadID = start.upload_id;
-        activeUploadId.current = uploadID;
-        const checksum = sha256File(file);
-        void checksum.catch(() => undefined);
-        if (fastTransfer.current) {
-          await uploadFileBinary(file, uploadID);
-        } else {
-          let sent = 0;
-          while (sent < file.size) {
-            if (uploadCancelled.current) {
-              await request("file.upload.cancel", { upload_id: uploadID }).catch(() => undefined);
-              break;
+          let targetDir = currentPath;
+          if (relParts.length > 1) {
+            for (const segment of relParts.slice(0, -1)) {
+              targetDir = joinRemotePath(targetDir, segment, separator);
             }
-            const buffer = await file.slice(sent, sent + legacyUploadChunkSize).arrayBuffer();
-            await request("file.upload.chunk", {
-              upload_id: uploadID,
-              offset: sent,
-              data: legacyBase64(buffer),
-            });
-            sent += buffer.byteLength;
-            setTransferLabel(t("terminal.files.upload_progress", {
-              name: file.name,
-              percent: Math.round((sent / Math.max(1, file.size)) * 100),
-            }));
+            if (!createdDirs.has(targetDir)) {
+              try {
+                await request("file.mkdir", { path: targetDir, recursive: true });
+              } catch (mkdirErr) {
+                const msg = mkdirErr instanceof Error ? mkdirErr.message : String(mkdirErr);
+                if (!/already exists|file exists/i.test(msg)) {
+                  throw mkdirErr;
+                }
+              }
+              createdDirs.add(targetDir);
+            }
           }
+          const fileName = relParts.length > 0 ? relParts[relParts.length - 1] : file.name;
+          if (!isSafeUploadFileName(fileName)) {
+            throw new Error(t("terminal.files.upload_failed"));
+          }
+          setTransferLabel(t("terminal.files.upload_progress", { name: fileName, percent: 0 }));
+          const start = await request("file.upload.start", {
+            path: joinRemotePath(targetDir, fileName, separator),
+            size: file.size,
+            overwrite: allowOverwrite,
+          });
+          if (uploadCancelled.current) {
+            if (start?.upload_id) {
+              await request("file.upload.cancel", { upload_id: start.upload_id }).catch(() => undefined);
+            }
+            break;
+          }
+          const uploadID = start.upload_id;
+          activeUploadId.current = uploadID;
+          const checksum = sha256File(file);
+          void checksum.catch(() => undefined);
+          if (fastTransfer.current) {
+            await uploadFileBinary(file, uploadID);
+          } else {
+            let sent = 0;
+            while (sent < file.size) {
+              if (uploadCancelled.current) {
+                await request("file.upload.cancel", { upload_id: uploadID }).catch(() => undefined);
+                break;
+              }
+              const buffer = await file.slice(sent, sent + legacyUploadChunkSize).arrayBuffer();
+              await request("file.upload.chunk", {
+                upload_id: uploadID,
+                offset: sent,
+                data: legacyBase64(buffer),
+              });
+              sent += buffer.byteLength;
+              setTransferLabel(t("terminal.files.upload_progress", {
+                name: fileName,
+                percent: Math.round((sent / Math.max(1, file.size)) * 100),
+              }));
+            }
+          }
+          if (uploadCancelled.current) break;
+          const sha256 = await checksum;
+          const finished = await request("file.upload.finish", { upload_id: uploadID, sha256 });
+          if (String(finished?.sha256 || "").toLowerCase() !== sha256) {
+            throw new Error(t("terminal.files.upload_checksum_mismatch", "上传文件校验不一致"));
+          }
+          okCount += 1;
+          if (!isMulti) {
+            toast.success(t("terminal.files.upload_done", { name: fileName }));
+          }
+        } catch (fileErr) {
+          if (uploadCancelled.current) break;
+          failCount += 1;
+          const msg = fileErr instanceof Error ? fileErr.message : t("terminal.files.upload_failed");
+          if (!firstError) firstError = msg;
+          if (!isMulti) {
+            toast.error(msg);
+          }
+        } finally {
+          activeUploadId.current = "";
         }
-        if (uploadCancelled.current) break;
-        const sha256 = await checksum;
-        const finished = await request("file.upload.finish", { upload_id: uploadID, sha256 });
-        if (String(finished?.sha256 || "").toLowerCase() !== sha256) {
-          throw new Error(t("terminal.files.upload_checksum_mismatch", "上传文件校验不一致"));
-        }
-        toast.success(t("terminal.files.upload_done", { name: file.name }));
       }
       if (uploadCancelled.current) {
         toast.info(t("terminal.files.upload_cancelled"));
-      }
-    } catch (error) {
-      if (uploadCancelled.current) {
-        toast.info(t("terminal.files.upload_cancelled"));
-      } else {
-        toast.error(error instanceof Error ? error.message : t("terminal.files.upload_failed"));
+      } else if (isMulti) {
+        if (failCount === 0) {
+          toast.success(
+            t("terminal.files.upload_batch_done", "已上传 {{count}} 个文件", { count: okCount }),
+          );
+        } else {
+          const summary = t(
+            "terminal.files.upload_batch_partial",
+            "上传完成：成功 {{ok}} 个，失败 {{fail}} 个",
+            { ok: okCount, fail: failCount },
+          );
+          toast.warning(firstError ? `${summary} (${firstError})` : summary);
+        }
       }
     } finally {
       activeUploadId.current = "";
       uploadCancelled.current = false;
+      uploadingRef.current = false;
       setUploading(false);
       setTransferLabel("");
       if (inputRef.current) inputRef.current.value = "";
-      void load();
+      if (folderInputRef.current) folderInputRef.current.value = "";
+      void load(currentPath, { mode: "none" });
     }
   };
 
   const queueUpload = (files: File[]) => {
-    if (!connected || !currentPath || !files.length) return;
+    if (!connected || !currentPath || !files.length || uploadingRef.current) return;
+    if (files.length > maxUploadFileCount) {
+      toast.error(
+        t("terminal.files.upload_too_many", "单次最多上传 {{max}} 个文件", { max: maxUploadFileCount }),
+      );
+      return;
+    }
     const existing = new Set(entries.map((entry) => entry.name.toLocaleLowerCase()));
-    const hasConflict = files.some((file) => existing.has(file.name.toLocaleLowerCase()));
+    let hasConflict = false;
+    for (const file of files) {
+      const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || "";
+      if (relPath) {
+        const parts = sanitizeRelativeUploadParts(relPath);
+        if (parts === null) {
+          toast.error(
+            t("terminal.files.upload_too_deep", "文件夹路径无效或层级超过 {{max}} 层限制", {
+              max: maxUploadFolderDepth,
+            }),
+          );
+          return;
+        }
+        const topName = parts[0] || file.name;
+        if (existing.has(topName.toLocaleLowerCase())) hasConflict = true;
+      } else if (existing.has(file.name.toLocaleLowerCase())) {
+        hasConflict = true;
+      }
+    }
     if (hasConflict && !overwrite) {
       setPendingOverwriteFiles(files);
       return;
@@ -728,7 +885,7 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
   });
 
   const handleDragEnter = (event: React.DragEvent<HTMLElement>) => {
-    if (!event.dataTransfer.types.includes("Files")) return;
+    if (uploadingRef.current || !event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();
     dragDepth.current += 1;
     setDropActive(true);
@@ -745,7 +902,7 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
     event.preventDefault();
     dragDepth.current = 0;
     setDropActive(false);
-    if (!connected) return;
+    if (!connected || uploadingRef.current) return;
     if (hasDraggedDirectory(event.dataTransfer.items)) {
       toast.error(t("terminal.files.folder_unsupported"));
       return;
@@ -773,7 +930,7 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
 
   const beginSelectionDrag = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.pointerType !== "mouse" || event.button !== 0 ||
-      (event.target as HTMLElement).closest("input, button, select, textarea, .remote-file-context-menu, [data-slot=\"checkbox\"]")) return;
+      (event.target as HTMLElement).closest("input, button, select, textarea, .remote-file-context-menu, .remote-file-name, [data-slot=\"checkbox\"]")) return;
     const wrap = tableWrapRef.current;
     if (!wrap) return;
     const rect = wrap.getBoundingClientRect();
@@ -847,7 +1004,7 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
       onDragOver={(event) => {
         if (!event.dataTransfer.types.includes("Files")) return;
         event.preventDefault();
-        event.dataTransfer.dropEffect = connected ? "copy" : "none";
+        event.dataTransfer.dropEffect = connected && !uploading ? "copy" : "none";
       }}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -860,12 +1017,30 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
             {connected ? t("terminal.files.connected") : t("terminal.files.not_connected")}
           </span>
         </div>
-        <IconButton size="small" title={t("terminal.files.refresh")} onClick={() => void load()} disabled={!connected || loading}>
+        <IconButton size="small" title={t("terminal.files.refresh")} onClick={() => void load(undefined, { mode: "none" })} disabled={!connected || loading}>
           <RefreshCw size={15} className={loading ? "remote-spin" : ""} />
         </IconButton>
       </div>
 
       <div className="remote-file-location">
+        <IconButton
+          size="small"
+          title={t("terminal.files.back", "后退")}
+          aria-label={t("terminal.files.back", "后退")}
+          disabled={!connected || !canGoBack}
+          onClick={goBack}
+        >
+          <ArrowLeft size={15} />
+        </IconButton>
+        <IconButton
+          size="small"
+          title={t("terminal.files.forward", "前进")}
+          aria-label={t("terminal.files.forward", "前进")}
+          disabled={!connected || !canGoForward}
+          onClick={goForward}
+        >
+          <ArrowRight size={15} />
+        </IconButton>
         <Button
           variant="outlined"
           className="remote-file-up"
@@ -908,12 +1083,26 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
       </div>
 
       <div className="remote-file-toolbar">
-        <input ref={inputRef} type="file" multiple hidden onChange={(event) => queueUpload(Array.from(event.target.files || []))} />
+        <input ref={inputRef} type="file" multiple hidden onChange={(event) => {
+          queueUpload(Array.from(event.target.files || []));
+          event.target.value = "";
+        }} />
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          hidden
+          {...({ webkitdirectory: "", directory: "" } as InputHTMLAttributes<HTMLInputElement>)}
+          onChange={(event) => {
+            queueUpload(Array.from(event.target.files || []));
+            event.target.value = "";
+          }}
+        />
         <Button
           className="remote-file-upload"
           variant="contained"
           disableElevation
-          disabled={!connected}
+          disabled={!connected || uploading}
           onClick={() => inputRef.current?.click()}
         >
           <Upload size={14} />
@@ -953,8 +1142,14 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
           onClose={() => setMoreMenuAnchor(null)}
           {...getAdminMenuProps()}
         >
+          <MenuItem disabled={!connected || uploading} onClick={() => { setMoreMenuAnchor(null); folderInputRef.current?.click(); }}>{t("terminal.files.upload_folder", "上传文件夹")}</MenuItem>
           <MenuItem disabled={!connected} onClick={() => { setMoreMenuAnchor(null); setCreateKind("file"); }}>{t("terminal.files.new_file")}</MenuItem>
           <MenuItem disabled={!connected} onClick={() => { setMoreMenuAnchor(null); setCreateKind("folder"); }}>{t("terminal.files.new_folder")}</MenuItem>
+          {onOpenTerminalInDir && (
+            <MenuItem disabled={!connected || !currentPath} onClick={() => { setMoreMenuAnchor(null); onOpenTerminalInDir(currentPath); }}>
+              {t("terminal.files.open_in_terminal", "在终端中打开")}
+            </MenuItem>
+          )}
           <MenuItem disabled={actionableEntries.length === 0} onClick={() => { setMoreMenuAnchor(null); copySelected(); }}>{t("common.copy")}</MenuItem>
           <MenuItem disabled={!connected || !currentPath || copiedEntries.length === 0} onClick={() => { setMoreMenuAnchor(null); void pasteCopied(); }}>{t("terminal.session.paste")}</MenuItem>
         </Menu>
@@ -981,7 +1176,7 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
         </div>
       )}
 
-      {dropActive && connected && (
+      {dropActive && connected && !uploading && (
         <div className="remote-file-drop-overlay" aria-hidden="true">
           <Upload size={24} />
           <strong>{t("terminal.files.drop_to_upload")}</strong>
@@ -1050,7 +1245,20 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
                   </span>
                 </TableCell>
                 <TableCell title={entry.protected ? t("terminal.files.protected_sqlite") : undefined}>
-                  <span className="remote-file-name">
+                  <span
+                    className="remote-file-name"
+                    draggable={connected}
+                    onDragStart={(event) => {
+                      if (dragToken) {
+                        event.dataTransfer.setData(
+                          "application/x-lite-remote-entry",
+                          JSON.stringify({ path: entry.path, directory: entry.directory, token: dragToken }),
+                        );
+                      }
+                      event.dataTransfer.setData("text/plain", entry.path);
+                      event.dataTransfer.effectAllowed = "copy";
+                    }}
+                  >
                     {entry.protected ? <LockKeyhole size={15} /> : entry.directory ? <Folder size={15} /> : <FileIcon size={15} />}
                     <span>{entry.name}</span>
                   </span>
@@ -1077,6 +1285,36 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onPointerDown={(event) => event.stopPropagation()}
         >
+          {onOpenTerminalInDir && (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!connected || !(selectedEntries.length === 1 && selectedEntries[0].directory ? selectedEntries[0].path : currentPath)}
+              onClick={() => {
+                const targetDir = selectedEntries.length === 1 && selectedEntries[0].directory
+                  ? selectedEntries[0].path
+                  : currentPath;
+                setContextMenu(null);
+                if (targetDir) onOpenTerminalInDir(targetDir);
+              }}
+            >
+              <TerminalIcon size={15} />{t("terminal.files.open_in_terminal", "在终端中打开")}
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            disabled={selectedEntries.length !== 1}
+            onClick={() => {
+              const entry = selectedEntries[0];
+              if (!entry) return;
+              setContextMenu(null);
+              setPropertiesEntry(entry);
+            }}
+          >
+            <Info size={15} />{t("terminal.files.properties", "属性")}
+          </button>
+          <div className="remote-file-context-separator" role="separator" />
           <button type="button" role="menuitem" disabled={!connected} onClick={() => {
             setContextMenu(null);
             setCreateName("");
@@ -1147,6 +1385,34 @@ const FileManager = forwardRef<FileManagerHandle, Props>(({ send, sendBinary, co
         <DialogActions>
           <Button onClick={() => setDeleteOpen(false)}>{t("common.cancel")}</Button>
           <Button color="error" variant="contained" onClick={() => void removeSelected()}>{t("common.delete")}</Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={propertiesEntry !== null} onClose={() => setPropertiesEntry(null)} {...remoteConfirmDialogProps} maxWidth="xs">
+        <DialogTitle>{t("terminal.files.properties", "属性")}</DialogTitle>
+        <DialogContent>
+          {propertiesEntry && (
+            <div style={{ display: "grid", gap: 8, fontSize: 13 }}>
+              <div><strong>{t("common.name")}:</strong> {propertiesEntry.name}</div>
+              <div style={{ wordBreak: "break-all" }}><strong>{t("terminal.files.path", "路径")}:</strong> {propertiesEntry.path}</div>
+              <div><strong>{t("terminal.files.type", "类型")}:</strong> {propertiesEntry.directory ? t("terminal.files.folder", "文件夹") : propertiesEntry.symlink ? t("terminal.files.symlink", "符号链接") : t("terminal.files.file")}</div>
+              <div><strong>{t("terminal.files.size")}:</strong> {propertiesEntry.directory ? "-" : `${formatBytes(propertiesEntry.size)} (${propertiesEntry.size} B)`}</div>
+              <div><strong>{t("terminal.files.permissions", "权限")}:</strong> <code>{propertiesEntry.mode || "-"}</code></div>
+              <div><strong>{t("terminal.files.modified")}:</strong> {formatDate(propertiesEntry.modified_at)}</div>
+            </div>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={async () => {
+            if (!propertiesEntry?.path) return;
+            try {
+              await writeClipboardText(propertiesEntry.path);
+              toast.success(t("copy_success"));
+            } catch {
+              toast.error(t("copy_failed", "复制失败"));
+            }
+          }}>{t("terminal.files.copy_path", "复制路径")}</Button>
+          <Button variant="contained" onClick={() => setPropertiesEntry(null)}>{t("common.close", "关闭")}</Button>
         </DialogActions>
       </Dialog>
 

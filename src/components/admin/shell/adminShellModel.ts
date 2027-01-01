@@ -51,7 +51,7 @@ export function compareSemver(left?: string | null, right?: string | null) {
 
 export function parseReleaseVersionHash(body?: string | null) {
   const match = body?.match(
-    /<!--\s*(?:lite|komari)-version-hash:\s*([a-z0-9]{7})\s*-->/i,
+    /<!--\s*lite-version-hash:\s*([a-z0-9]{7})\s*-->/i,
   );
   return match?.[1]?.toLowerCase() ?? null;
 }
@@ -74,7 +74,7 @@ export function formatReleaseVersion(release?: GithubReleaseInfo | null) {
 
 export function visibleReleaseBody(body?: string | null) {
   return (body ?? "")
-    .replace(/<!--\s*(?:lite|komari)-version-hash:\s*[a-z0-9]{7}\s*-->/i, "")
+    .replace(/<!--\s*lite-version-hash:\s*[a-z0-9]{7}\s*-->/i, "")
     .trim();
 }
 

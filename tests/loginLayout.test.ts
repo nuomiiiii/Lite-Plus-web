@@ -61,6 +61,10 @@ test("login fields use localized placeholders", () => {
   assert.match(loginSource, /placeholder=\{t\("login\.username_placeholder"\)\}/);
   assert.match(loginSource, /placeholder=\{t\("login\.password_placeholder"\)\}/);
   assert.match(loginSource, /localizeLoginError\(result\.message, t\)/);
+  assert.match(loginSource, /localizeLoginError\(optionsBody\.message, t, "login\.passkey_failed"\)/);
+  assert.match(loginSource, /localizeLoginError\(verifyBody\.message, t, "login\.passkey_failed"\)/);
+  assert.match(loginSource, /useSearchParams/);
+  assert.doesNotMatch(loginSource, /window\.history\.replaceState/);
   assert.doesNotMatch(loginSource, /setErrorMsg\(result\.message\)/);
 });
 
@@ -72,6 +76,8 @@ test("login shows two-factor only after the server asks for it", () => {
   assert.match(loginSource, /autoComplete="username"/);
   assert.match(loginSource, /autoComplete="current-password"/);
   assert.match(loginSource, /autoComplete="one-time-code"/);
+  assert.match(loginSource, /TWO_FACTOR_OR_RECOVERY_INPUT_PROPS/);
+  assert.doesNotMatch(loginSource, /replace\(\/\[\^a-zA-Z0-9-\]\/g/);
   assert.match(adminAuthSource, /loginTwoFactorRequiredMessage = "2FA code is required"/);
   assert.match(authPageSource, /export const authFieldSx/);
   assert.match(authPageSource, /minHeight: 60/);

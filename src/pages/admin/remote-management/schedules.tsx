@@ -33,6 +33,11 @@ import { RequireAllowRemoteManagement } from "@/components/admin/RemoteManagemen
 import RemoteExecNodeSelector from "@/components/remote/RemoteExecNodeSelector";
 import Loading from "@/components/loading";
 import { AdminNodeLiveDataProvider } from "@/hooks/use-admin-node-live-data";
+import {
+  sanitizeTwoFactorInput,
+  TWO_FACTOR_OR_RECOVERY_INPUT_PROPS,
+} from "@/utils/twoFactorInput";
+import { usePasskeyAvailable } from "@/hooks/usePasskeyAvailable";
 import { startVisibleInterval } from "@/hooks/useVisibleInterval";
 import { NodeDetailsProvider, useNodeDetails, type NodeDetail } from "@/contexts/NodeDetailsContext";
 import { CommandClipboardProvider } from "@/contexts/CommandClipboardContext";
@@ -198,7 +203,7 @@ function SchedulesContent() {
   const [deleting, setDeleting] = useState<Schedule | null>(null);
   const [taskQuery, setTaskQuery] = useState("");
   const [busyId, setBusyId] = useState("");
-  const [passkeyAvailable, setPasskeyAvailable] = useState(false);
+  const passkeyAvailable = usePasskeyAvailable();
   const [hasGrant, setHasGrant] = useState(() => Boolean(loadStoredRemoteGrant(GRANT_SCOPE)));
   const grantRef = useRef("");
   const grantExpiresAtRef = useRef(0);
@@ -240,16 +245,6 @@ function SchedulesContent() {
       clearGrant();
     }, 1000);
   }, [clearGrant, hasGrant]);
-
-  useEffect(() => {
-    fetch("/api/admin/account/passkeys")
-      .then((response) => response.json())
-      .then((body) => {
-        const items = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
-        setPasskeyAvailable(items.length > 0);
-      })
-      .catch(() => setPasskeyAvailable(false));
-  }, []);
 
   const reload = useCallback(async () => {
     const response = await fetch("/api/admin/scheduled-exec");
@@ -1089,15 +1084,15 @@ function ScheduleDialog({
             size="small"
             className="w-full sm:w-64"
             type={twoFaEnabled ? "text" : "password"}
-            inputMode={twoFaEnabled ? "numeric" : undefined}
             autoComplete={twoFaEnabled ? "one-time-code" : "current-password"}
-            placeholder={hasGrant ? t("scheduled_exec.grant_ready") : twoFaEnabled ? t("admin.nodeTable.twoFactorCode") : t("login.password")}
+            placeholder={hasGrant ? t("scheduled_exec.grant_ready") : twoFaEnabled ? t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码") : t("login.password")}
             value={twoFaEnabled ? otp : password}
             onChange={(event) => {
               const value = event.target.value;
-              if (twoFaEnabled) setOtp(value.replace(/\D/g, "").slice(0, 6));
+              if (twoFaEnabled) setOtp(sanitizeTwoFactorInput(value));
               else setPassword(value);
             }}
+            slotProps={{ htmlInput: twoFaEnabled ? TWO_FACTOR_OR_RECOVERY_INPUT_PROPS : undefined }}
             sx={{ "& .MuiOutlinedInput-root": { height: 40, borderRadius: "8px", bgcolor: "background.paper" } }}
           />
           <MuiButton
@@ -1293,13 +1288,14 @@ function ReauthDialog({
           size="small"
           type={twoFaEnabled ? "text" : "password"}
           autoComplete={twoFaEnabled ? "one-time-code" : "current-password"}
-          placeholder={twoFaEnabled ? t("admin.nodeTable.twoFactorCode") : t("login.password")}
+          placeholder={twoFaEnabled ? t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码") : t("login.password")}
           value={twoFaEnabled ? otp : password}
           onChange={(event) => {
             const value = event.target.value;
-            if (twoFaEnabled) setOtp(value.replace(/\D/g, "").slice(0, 6));
+            if (twoFaEnabled) setOtp(sanitizeTwoFactorInput(value));
             else setPassword(value);
           }}
+          slotProps={{ htmlInput: twoFaEnabled ? TWO_FACTOR_OR_RECOVERY_INPUT_PROPS : undefined }}
         />
         <Flex gap="2" justify="end">
           {passkeyAvailable ? (

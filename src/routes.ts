@@ -162,12 +162,6 @@ const NotFound = lazy(() => import("./pages/404"));
 
 export const routes: RouteObject[] = [
   {
-    path: "/admin/update/1.2.7",
-    element: React.createElement(
-      lazy(() => import("./pages/admin/update_1_2_7"))
-    ),
-  },
-  {
     path: "/admin/update/storage-v4",
     element: React.createElement(
       lazy(() => import("./pages/admin/update_storage_v4"))

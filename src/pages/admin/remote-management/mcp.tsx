@@ -26,6 +26,9 @@ import {
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
+import { writeClipboardText } from "@/utils/clipboard";
+import { sanitizeTwoFactorInput, TWO_FACTOR_CODE_MAX_LENGTH } from "@/utils/twoFactorInput";
+import { usePasskeyAvailable } from "@/hooks/usePasskeyAvailable";
 
 import AdminPageTitle from "@/components/admin/AdminPageTitle";
 import { AdminMobileCardStack, AdminMobileListCard } from "@/components/admin/AdminMobileListCard";
@@ -559,8 +562,12 @@ function MCPSettingsTab({
 
   const copyEndpoint = async () => {
     if (!settings?.endpoint) return;
-    await navigator.clipboard?.writeText(settings.endpoint);
-    toast.success(t("copy_success"));
+    try {
+      await writeClipboardText(settings.endpoint);
+      toast.success(t("copy_success"));
+    } catch {
+      toast.error(t("copy_failed", "复制失败"));
+    }
   };
 
   const save = async () => {
@@ -2394,8 +2401,12 @@ function MCPAuthorizedDialog({
               startIcon={<Copy size={16} />}
               disabled={!callbackURL}
               onClick={async () => {
-                await navigator.clipboard?.writeText(callbackURL);
-                toast.success(t("copy_success"));
+                try {
+                  await writeClipboardText(callbackURL);
+                  toast.success(t("copy_success"));
+                } catch {
+                  toast.error(t("copy_failed", "复制失败"));
+                }
               }}
               sx={{ mt: 1.5, ...ADMIN_LIST_ACTION_SX }}
             >
@@ -2461,7 +2472,7 @@ function MCPAuthorizeDialog({
   const [denyingID, setDenyingID] = useState("");
   const [missingClient, setMissingClient] = useState(!requestID);
   const [requestReady, setRequestReady] = useState(false);
-  const [passkeyAvailable, setPasskeyAvailable] = useState(false);
+  const passkeyAvailable = usePasskeyAvailable(open);
 
   useEffect(() => {
     setSelected(prefillNodes);
@@ -2472,19 +2483,9 @@ function MCPAuthorizeDialog({
   }, [editLease, prefillAllNodes]);
 
   useEffect(() => {
-    if (!open) {
-      setPasskeyAvailable(false);
-      return;
-    }
+    if (!open) return;
     if (editLease) setLongTerm(editLease.long_term === true);
     else setLongTerm(false);
-    fetch("/api/admin/account/passkeys")
-      .then((response) => response.json())
-      .then((body) => {
-        const items = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
-        setPasskeyAvailable(items.length > 0);
-      })
-      .catch(() => setPasskeyAvailable(false));
   }, [open, editLease]);
 
   useEffect(() => {
@@ -2651,7 +2652,7 @@ function MCPAuthorizeDialog({
             note,
           }),
           password: usePasskey || twoFaEnabled ? undefined : secret,
-          otp: usePasskey || !twoFaEnabled ? undefined : secret,
+          otp: usePasskey || !twoFaEnabled ? undefined : sanitizeTwoFactorInput(secret),
           ceremony_id,
           credential,
         }),
@@ -3206,12 +3207,12 @@ function MCPAuthorizeDialog({
               icon={twoFaEnabled ? <LockKeyhole size={16} /> : undefined}
               name={twoFaEnabled ? "otp" : "password"}
               value={secret}
-              onChange={setSecret}
+              onChange={(value) => setSecret(twoFaEnabled ? sanitizeTwoFactorInput(value) : value)}
               type={twoFaEnabled ? "text" : "password"}
-              placeholder={twoFaEnabled ? t("mcp.totp_placeholder") : undefined}
+              placeholder={twoFaEnabled ? t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码") : undefined}
               autoComplete={twoFaEnabled ? "one-time-code" : "current-password"}
-              inputMode={twoFaEnabled ? "numeric" : "text"}
-              maxLength={twoFaEnabled ? 6 : undefined}
+              inputMode="text"
+              maxLength={twoFaEnabled ? TWO_FACTOR_CODE_MAX_LENGTH : undefined}
               ariaLabel={twoFaEnabled ? t("mcp.totp_label") : t("login.password")}
             />
           </Box>

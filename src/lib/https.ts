@@ -122,7 +122,7 @@ export function buildHTTPFallbackURL(
       `${location.pathname}${location.search}${location.hash}`,
       origin,
     );
-    fallback.searchParams.set("_komari_http_recovery", recoveryToken);
+    fallback.searchParams.set("_lite_http_recovery", recoveryToken);
     return fallback.toString();
   } catch {
     return null;

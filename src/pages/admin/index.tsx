@@ -10,6 +10,8 @@ import {
 } from "@/utils/agentInstall";
 import { normalizeOptionalServiceUrl } from "@/utils/serviceUrl";
 import { writeClipboardText } from "@/utils/clipboard";
+import { sanitizeTwoFactorInput, TWO_FACTOR_CODE_MAX_LENGTH } from "@/utils/twoFactorInput";
+import { usePasskeyAvailable } from "@/hooks/usePasskeyAvailable";
 import React, { useEffect, useState } from "react";
 import {
   NodeDetailsProvider,
@@ -18,6 +20,7 @@ import {
 } from "@/contexts/NodeDetailsContext";
 import { createInstallTokenSession, installCommandCopyAllowed } from "@/lib/installTokenSession";
 import { AdminMobileCardStack, AdminMobileListCard } from "@/components/admin/AdminMobileListCard";
+import AdminNodeBatchBar from "@/components/admin/AdminNodeBatchBar";
 import {
   NODE_COLUMN_KEYS,
   NODE_COLUMN_MIN,
@@ -118,7 +121,15 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { formatBytes, isNegativeByteInput, parseBytesStrict, stringToBytes } from "@/utils/unitHelper";
+import {
+  autocompleteByteUnitInput,
+  formatBytes,
+  formatTrafficLimitBytes,
+  isNegativeByteInput,
+  normalizeByteUnitShorthand,
+  parseTrafficCalibrationInput,
+  parseTrafficLimitBytes,
+} from "@/utils/unitHelper";
 import { normalizeBandwidth } from "@/utils/bandwidth";
 import { formatTrafficCalibrationCycleRange } from "@/utils/trafficCycle";
 import {
@@ -169,9 +180,11 @@ import { useAdminDefaultPageSize } from "@/hooks/useAdminDefaultPageSize";
 import { startVisibleInterval, useVisibleInterval } from "@/hooks/useVisibleInterval";
 import {
   AdminNodeLiveDataProvider,
+  clearAdminNodeLiveDataCache,
   nodeOnlineState,
   useAdminNodeOnlineStatus,
 } from "@/hooks/use-admin-node-live-data";
+import { invalidateDashboardTrafficCaches } from "@/utils/dashboardApi";
 import {
   getRegionCode,
   getRegionDisplayName,
@@ -275,6 +288,7 @@ function NodeListDragPreview({ nodes }: { nodes: readonly NodeDetail[] }) {
 
 function nodeSearchHaystack(node: NodeDetail) {
   return [
+    node.uuid,
     node.name,
     node.ipv4,
     node.ipv6,
@@ -645,11 +659,15 @@ const SortableRow = React.memo(({
   settings,
   online,
   reorderEnabled,
+  selected,
+  onToggleSelect,
 }: {
   node: NodeDetail;
   settings: any;
   online: boolean | null;
   reorderEnabled: boolean;
+  selected: boolean;
+  onToggleSelect: (uuid: string) => void;
 }) => {
   const { attributes, listeners, setNodeRef, isDragging } = useSortable({
     id: node.uuid,
@@ -661,6 +679,7 @@ const SortableRow = React.memo(({
       ref={setNodeRef}
       className={`text-sm hover:bg-[var(--accent-a2)] [&>td]:align-middle [&>td]:py-2.5${isDragging ? " admin-node-sortable-origin" : ""}`}
       style={{ borderColor: "var(--gray-a5)" }}
+      data-state={selected ? "selected" : undefined}
       data-node-status={online === null ? "pending" : online ? "online" : "offline"}
     >
       <SortableRowCells
@@ -668,6 +687,8 @@ const SortableRow = React.memo(({
         settings={settings}
         online={online}
         reorderEnabled={reorderEnabled}
+        selected={selected}
+        onToggleSelect={onToggleSelect}
         attributes={attributes}
         listeners={listeners}
       />
@@ -681,6 +702,8 @@ const SortableRowCells = React.memo(function SortableRowCells({
   settings,
   online,
   reorderEnabled,
+  selected,
+  onToggleSelect,
   attributes,
   listeners,
 }: {
@@ -688,6 +711,8 @@ const SortableRowCells = React.memo(function SortableRowCells({
   settings: any;
   online: boolean | null;
   reorderEnabled: boolean;
+  selected: boolean;
+  onToggleSelect: (uuid: string) => void;
   attributes: React.HTMLAttributes<HTMLElement>;
   listeners: Record<string, unknown> | undefined;
 }) {
@@ -737,7 +762,20 @@ const SortableRowCells = React.memo(function SortableRowCells({
         data-label={t("admin.nodeTable.name")}
         title={node.name}
       >
-        <NodeNameLink node={node} online={online} />
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Checkbox
+            checked={selected}
+            onCheckedChange={() => onToggleSelect(node.uuid)}
+            aria-label={t("admin.batch.select_node", {
+              name: node.name,
+              defaultValue: "选择节点 {{name}}",
+            })}
+            sx={{ width: 26, height: 26, p: 0.25 }}
+          />
+          <div className="min-w-0 flex-1">
+            <NodeNameLink node={node} online={online} />
+          </div>
+        </div>
       </TableCell>
       <TableCell className="!align-middle overflow-hidden" data-label={t("admin.nodeTable.network", "网络")}>
         <div className="flex min-w-0 flex-col justify-center text-sm leading-[1.125rem] text-muted-foreground">
@@ -825,11 +863,15 @@ const SortableMobileCard = React.memo(function SortableMobileCard({
   settings,
   online,
   reorderEnabled,
+  selected,
+  onToggleSelect,
 }: {
   node: NodeDetail;
   settings: any;
   online: boolean | null;
   reorderEnabled: boolean;
+  selected: boolean;
+  onToggleSelect: (uuid: string) => void;
 }) {
   const { attributes, listeners, setNodeRef, isDragging } = useSortable({
     id: node.uuid,
@@ -935,7 +977,22 @@ const SortableMobileCard = React.memo(function SortableMobileCard({
       ref={setNodeRef}
       dense
       style={isDragging ? NODE_LIST_ORIGIN_STYLE : undefined}
-      title={<NodeNameLink node={node} online={online} />}
+      title={
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Checkbox
+            checked={selected}
+            onCheckedChange={() => onToggleSelect(node.uuid)}
+            aria-label={t("admin.batch.select_node", {
+              name: node.name,
+              defaultValue: "选择节点 {{name}}",
+            })}
+            sx={{ width: 28, height: 28, p: 0.25 }}
+          />
+          <div className="min-w-0 flex-1">
+            <NodeNameLink node={node} online={online} />
+          </div>
+        </div>
+      }
       headerExtra={
         <button
           type="button"
@@ -984,6 +1041,7 @@ const NodeTable = ({
   reorderEnabled: boolean;
 }) => {
   const { t } = useTranslation();
+  const { refresh } = useNodeDetails();
   const isMobile = useIsMobile();
   const sensors = useSensors(
     useSensor(MouseSensor, {
@@ -1003,6 +1061,15 @@ const NodeTable = ({
   );
   // 添加 localNodes 状态，实现即时 UI 更新
   const [localNodes, setLocalNodes] = useState<NodeDetail[]>(nodes);
+  const [selectedUuids, setSelectedUuids] = useState<Set<string>>(() => new Set());
+  const toggleSelectNode = React.useCallback((uuid: string) => {
+    setSelectedUuids((prev) => {
+      const next = new Set(prev);
+      if (next.has(uuid)) next.delete(uuid);
+      else next.add(uuid);
+      return next;
+    });
+  }, []);
   const [columnWidths, setColumnWidths] = useState<NodeColumnWidths | null>(() => readNodeColumnWidths());
   const [defaultLayout, setDefaultLayout] = useState<NodeColumnWidths | null>(null);
   const [sortColumnWidth, setSortColumnWidth] = useState(() => readNodeColumnLayout()?.sort ?? NODE_SORT_COLUMN_WIDTH);
@@ -1076,6 +1143,43 @@ const NodeTable = ({
   React.useEffect(() => {
     setLocalNodes(nodes);
   }, [nodes]);
+  React.useEffect(() => {
+    const valid = new Set(localNodes.map((n) => n.uuid));
+    setSelectedUuids((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [localNodes]);
+  const visibleSelectedCount = visibleNodes.filter((node) =>
+    selectedUuids.has(node.uuid),
+  ).length;
+  const pageSelectState: boolean | "indeterminate" =
+    visibleNodes.length === 0 || visibleSelectedCount === 0
+      ? false
+      : visibleSelectedCount === visibleNodes.length
+        ? true
+        : "indeterminate";
+  const toggleSelectVisiblePage = (checked: boolean | "indeterminate") => {
+    setSelectedUuids((prev) => {
+      const next = new Set(prev);
+      if (checked === true) {
+        for (const node of visibleNodes) next.add(node.uuid);
+      } else {
+        for (const node of visibleNodes) next.delete(node.uuid);
+      }
+      return next;
+    });
+  };
+  const selectedNodes = React.useMemo(
+    () => localNodes.filter((node) => selectedUuids.has(node.uuid)),
+    [localNodes, selectedUuids],
+  );
   React.useEffect(() => {
     setCurrentPage((page) => Math.min(page, totalPages));
   }, [totalPages]);
@@ -1241,59 +1345,87 @@ const NodeTable = ({
   );
 
   return (
-    <div className="admin-responsive-table-wrap admin-node-list-dnd-wrap overflow-x-auto">
-      <DndContext
-        sensors={sensors}
-        collisionDetection={nodeListCollisionDetection}
-        autoScroll={NODE_LIST_AUTO_SCROLL}
-        measuring={NODE_LIST_MEASURING}
-        modifiers={NODE_LIST_DND_MODIFIERS}
-        onDragStart={handleDragStart}
-        onDragEnd={handleDragEnd}
-        onDragCancel={stopNodeListDragging}
-      >
-        {isMobile ? (
-          <SortableContext
-            items={visibleNodes.map((node) => node.uuid)}
-            strategy={NODE_LIST_SORTING_STRATEGY}
-          >
-            <AdminMobileCardStack>
-              {visibleNodes.map((node) => (
-                <SortableMobileCard
-                  key={node.uuid}
-                  node={node}
-                  settings={settings}
-                  online={nodeOnlineState(available, onlineSet, node.uuid)}
-                  reorderEnabled={reorderEnabled}
-                />
-              ))}
-            </AdminMobileCardStack>
-          </SortableContext>
-        ) : (
-        <div ref={tableWrapRef}>
-        <Table
-          className={`admin-responsive-table admin-node-table min-w-[1172px] table-fixed text-sm${billingStack ? " admin-node-billing-stack" : ""}${activeWidths ? " is-column-sized" : ""}`}
+    <div className="admin-node-list-body">
+      <AdminNodeBatchBar
+        selectedNodes={selectedNodes}
+        totalFilteredCount={localNodes.length}
+        settings={settings}
+        onSelectAllFiltered={() =>
+          setSelectedUuids(new Set(localNodes.map((node) => node.uuid)))
+        }
+        onClearSelection={() => setSelectedUuids(new Set())}
+        onDeselectUuids={(uuids) =>
+          setSelectedUuids((prev) => {
+            const next = new Set(prev);
+            for (const id of uuids) next.delete(id);
+            return next;
+          })
+        }
+        onCompleted={refresh}
+      />
+      <div className="admin-responsive-table-wrap admin-node-list-dnd-wrap overflow-x-auto">
+        <DndContext
+          sensors={sensors}
+          collisionDetection={nodeListCollisionDetection}
+          autoScroll={NODE_LIST_AUTO_SCROLL}
+          measuring={NODE_LIST_MEASURING}
+          modifiers={NODE_LIST_DND_MODIFIERS}
+          onDragStart={handleDragStart}
+          onDragEnd={handleDragEnd}
+          onDragCancel={stopNodeListDragging}
         >
-          {activeWidths ? (
-            <colgroup>
-              <col style={{ width: activeSort }} />
-              {NODE_COLUMN_KEYS.map((key) => (
-                <col
-                  key={key}
-                  style={{ width: activeWidths[key] }}
-                />
-              ))}
-            </colgroup>
-          ) : null}
-          <TableHeader>
-            <TableRow>
-              <TableHead className="w-[44px]" style={activeWidths ? nodeColumnStyle(activeSort) : undefined}>
-                <span className="sr-only">{t("common.sort", "排序")}</span>
-              </TableHead>
-              <TableHead className="w-[170px]" style={nodeColumnStyle(activeWidths?.name)}>
-                {t("admin.nodeTable.name")}
-                {resizeHandle("name")}
-              </TableHead>
+          {isMobile ? (
+            <SortableContext
+              items={visibleNodes.map((node) => node.uuid)}
+              strategy={NODE_LIST_SORTING_STRATEGY}
+            >
+              <AdminMobileCardStack>
+                {visibleNodes.map((node) => (
+                  <SortableMobileCard
+                    key={node.uuid}
+                    node={node}
+                    settings={settings}
+                    online={nodeOnlineState(available, onlineSet, node.uuid)}
+                    reorderEnabled={reorderEnabled}
+                    selected={selectedUuids.has(node.uuid)}
+                    onToggleSelect={toggleSelectNode}
+                  />
+                ))}
+              </AdminMobileCardStack>
+            </SortableContext>
+          ) : (
+          <div ref={tableWrapRef}>
+          <Table
+            className={`admin-responsive-table admin-node-table min-w-[1172px] table-fixed text-sm${billingStack ? " admin-node-billing-stack" : ""}${activeWidths ? " is-column-sized" : ""}`}
+          >
+            {activeWidths ? (
+              <colgroup>
+                <col style={{ width: activeSort }} />
+                {NODE_COLUMN_KEYS.map((key) => (
+                  <col
+                    key={key}
+                    style={{ width: activeWidths[key] }}
+                  />
+                ))}
+              </colgroup>
+            ) : null}
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-[44px]" style={activeWidths ? nodeColumnStyle(activeSort) : undefined}>
+                  <span className="sr-only">{t("common.sort", "排序")}</span>
+                </TableHead>
+                <TableHead className="w-[170px]" style={nodeColumnStyle(activeWidths?.name)}>
+                  <span className="inline-flex items-center gap-1.5">
+                    <Checkbox
+                      checked={pageSelectState}
+                      onCheckedChange={toggleSelectVisiblePage}
+                      aria-label={t("admin.batch.select_page", "全选当前页")}
+                      sx={{ width: 26, height: 26, p: 0.25 }}
+                    />
+                    <span>{t("admin.nodeTable.name")}</span>
+                  </span>
+                  {resizeHandle("name")}
+                </TableHead>
               <TableHead className="w-[170px]" style={nodeColumnStyle(activeWidths?.network)}>
                 {t("admin.nodeTable.network", "网络")}
                 {resizeHandle("network")}
@@ -1348,6 +1480,8 @@ const NodeTable = ({
                   settings={settings}
                   online={nodeOnlineState(available, onlineSet, node.uuid)}
                   reorderEnabled={reorderEnabled}
+                  selected={selectedUuids.has(node.uuid)}
+                  onToggleSelect={toggleSelectNode}
                 />
               ))}
             </SortableContext>
@@ -1373,6 +1507,7 @@ const NodeTable = ({
           <NodeListDragPreview nodes={localNodes} />
         </DragOverlay>
       </DndContext>
+      </div>
     </div>
   );
 };
@@ -1434,15 +1569,6 @@ type TrafficCalibrationSnapshot = {
   history: TrafficCalibrationHistory[];
   history_complete?: boolean;
 };
-
-const trafficInputPattern = /^\s*(\d+(?:\.\d+)?)\s*(b|kb|kib|mb|mib|gb|gib|tb|tib|pb|pib)?\s*$/i;
-
-function parseTrafficInput(value: string): number | null {
-  if (!trafficInputPattern.test(value)) return null;
-  const bytes = stringToBytes(value);
-  if (!Number.isSafeInteger(bytes) || bytes < 0) return null;
-  return bytes;
-}
 
 function formatSignedTraffic(value: number): string {
   if (value === 0) return formatBytes(0);
@@ -1558,8 +1684,8 @@ function TrafficCalibrationButton({ node, initiallyOpen = false, onClose }: { no
   };
 
   const saveCalibration = async () => {
-    const up = parseTrafficInput(targetUp);
-    const down = parseTrafficInput(targetDown);
+    const up = parseTrafficCalibrationInput(targetUp);
+    const down = parseTrafficCalibrationInput(targetDown);
     if (up === null || down === null) {
       setError(t("admin.nodeTable.trafficCalibration.invalidValue"));
       return;
@@ -1586,6 +1712,8 @@ function TrafficCalibrationButton({ node, initiallyOpen = false, onClose }: { no
       setTargetDown(formatBytes(next.effective.down));
       setAvailable(true);
       setReason("");
+      invalidateDashboardTrafficCaches();
+      clearAdminNodeLiveDataCache();
       toast.success(t("admin.nodeTable.trafficCalibration.saved"));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -1700,11 +1828,21 @@ function TrafficCalibrationButton({ node, initiallyOpen = false, onClose }: { no
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <label className="flex min-w-0 flex-col gap-2 text-sm font-semibold">
                     {t("admin.nodeTable.trafficCalibration.targetUp")}
-                    <TextField.Root value={targetUp} onChange={(event) => setTargetUp(event.target.value)} placeholder="10 GB" />
+                    <TextField.Root
+                      value={targetUp}
+                      onChange={(event) => setTargetUp((prev) => autocompleteByteUnitInput(event.target.value, prev))}
+                      onBlur={() => setTargetUp((prev) => normalizeByteUnitShorthand(prev))}
+                      placeholder="10 GB"
+                    />
                   </label>
                   <label className="flex min-w-0 flex-col gap-2 text-sm font-semibold">
                     {t("admin.nodeTable.trafficCalibration.targetDown")}
-                    <TextField.Root value={targetDown} onChange={(event) => setTargetDown(event.target.value)} placeholder="10 GB" />
+                    <TextField.Root
+                      value={targetDown}
+                      onChange={(event) => setTargetDown((prev) => autocompleteByteUnitInput(event.target.value, prev))}
+                      onBlur={() => setTargetDown((prev) => normalizeByteUnitShorthand(prev))}
+                      placeholder="10 GB"
+                    />
                   </label>
                 </div>
 
@@ -1816,26 +1954,6 @@ function DeleteButton({ node, initiallyOpen = false, onClose }: { node: NodeDeta
   );
 }
 
-function useAccountPasskeyAvailable() {
-  const [passkeyAvailable, setPasskeyAvailable] = React.useState(false);
-  React.useEffect(() => {
-    let cancelled = false;
-    fetch("/api/admin/account/passkeys")
-      .then((response) => response.json())
-      .then((body) => {
-        const items = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
-        if (!cancelled) setPasskeyAvailable(items.length > 0);
-      })
-      .catch(() => {
-        if (!cancelled) setPasskeyAvailable(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-  return passkeyAvailable;
-}
-
 function NodeIdentityAuthDialog({
   otpFieldId,
   otpFieldRef,
@@ -1858,7 +1976,7 @@ function NodeIdentityAuthDialog({
   onConfirmPasskey: () => Promise<void>;
 }) {
   const { t } = useTranslation();
-  const passkeyAvailable = useAccountPasskeyAvailable();
+  const passkeyAvailable = usePasskeyAvailable();
   const [passkeyBusy, setPasskeyBusy] = React.useState(false);
   const busy = submitting || passkeyBusy;
 
@@ -1882,7 +2000,7 @@ function NodeIdentityAuthDialog({
           autoComplete="on"
           onSubmit={(event) => {
             event.preventDefault();
-            if (otpInput.length === 6 && !busy) {
+            if (otpInput.trim().length >= 6 && !busy) {
               onConfirmOtp();
             }
           }}
@@ -1892,17 +2010,15 @@ function NodeIdentityAuthDialog({
             id={otpFieldId}
             name="one-time-code"
             type="text"
-            inputMode="numeric"
+            inputMode="text"
             autoComplete="one-time-code"
             autoFocus
-            maxLength={6}
+            maxLength={TWO_FACTOR_CODE_MAX_LENGTH}
             color={otpInvalid ? "red" : undefined}
             disabled={busy}
             value={otpInput}
-            onChange={(event) =>
-              onOtpChange(event.currentTarget.value.replace(/\D/g, "").slice(0, 6))
-            }
-            placeholder={t("admin.nodeTable.identityAuthInput", "6 位动态口令")}
+            onChange={(event) => onOtpChange(sanitizeTwoFactorInput(event.currentTarget.value))}
+            placeholder={t("login.two_factor_or_recovery_placeholder", "6 位验证码或 XXXX-XXXX 恢复码")}
             aria-label={t("admin.nodeTable.identityAuthInput", "6 位动态口令")}
           />
           {otpInvalid ? (
@@ -1934,7 +2050,7 @@ function NodeIdentityAuthDialog({
             ) : null}
             <Button
               type="submit"
-              disabled={otpInput.length !== 6 || busy}
+              disabled={otpInput.trim().length < 6 || busy}
             >
               {t("common.confirm", "确认")}
             </Button>
@@ -3389,7 +3505,7 @@ function GenerateCommandButton({ node, settings, initiallyOpen = false, onClose 
                   <Text size="1" color="gray">
                     {t(
                       "admin.nodeTable.monthRotateHint",
-                      "流量重置时间按厂商账单填写，轻量.Lite 会换算到北京时间才重置。",
+                      "流量重置时间按厂商账单填写，Lite 会换算到北京时间才重置。",
                     )}
                   </Text>
                 </Flex>
@@ -3559,7 +3675,7 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
   const [saving, setSaving] = useState(false);
   const [traffic_limit, setTrafficLimit] = useState(node.traffic_limit || 0);
   const [trafficLimitInput, setTrafficLimitInput] = useState(() =>
-    formatBytes(Math.max(0, node.traffic_limit || 0)),
+    formatTrafficLimitBytes(Math.max(0, node.traffic_limit || 0)),
   );
   const [traffic_limit_type, setTrafficLimitType] = useState(node.traffic_limit_type || "sum");
   const [trafficResetDay, setTrafficResetDay] = useState(node.traffic_reset_day ?? 0);
@@ -3574,7 +3690,7 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
   );
   const [trafficResetAllowance, setTrafficResetAllowance] = useState(Math.max(0, node.traffic_reset_allowance ?? 0));
   const [trafficResetAllowanceInput, setTrafficResetAllowanceInput] = useState(() =>
-    formatBytes(Math.max(0, node.traffic_reset_allowance ?? 0)),
+    formatTrafficLimitBytes(Math.max(0, node.traffic_reset_allowance ?? 0)),
   );
   const pendingSavedEditRef = React.useRef<{
     hidden: boolean;
@@ -3621,7 +3737,9 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
 
   const applyEditForm = (form: ReturnType<typeof editFormFromNode>) => {
     setHidden(form.hidden);
-    setTrafficLimit(form.traffic_limit);
+    const limit = Math.max(0, form.traffic_limit);
+    setTrafficLimit(limit);
+    setTrafficLimitInput(formatTrafficLimitBytes(limit));
     setTrafficLimitType(form.traffic_limit_type);
     setTrafficResetDay(form.trafficResetDay);
     setTrafficResetTime(form.trafficResetTime);
@@ -3629,7 +3747,7 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
     setRegionOverride(form.regionOverride);
     const allowance = Math.max(0, form.trafficResetAllowance);
     setTrafficResetAllowance(allowance);
-    setTrafficResetAllowanceInput(formatBytes(allowance));
+    setTrafficResetAllowanceInput(formatTrafficLimitBytes(allowance));
   };
 
   const hydrateEditForm = () => {
@@ -3667,11 +3785,23 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
   ]);
 
   const save = async () => {
+    const parsedTrafficLimit = parseTrafficLimitBytes(trafficLimitInput);
+    if (isNegativeByteInput(trafficLimitInput) || parsedTrafficLimit === null) {
+      toast.error(t("admin.nodeTable.trafficCalibration.invalidValue"));
+      return;
+    }
+    const parsedResetAllowance = parseTrafficLimitBytes(trafficResetAllowanceInput);
     if (isNegativeByteInput(trafficResetAllowanceInput) || trafficResetAllowance < 0) {
       toast.error(t("admin.nodeEdit.trafficResetAllowanceNonNegative", "重置流量额度不能为负数"));
       return;
     }
-    if (trafficResetAllowance > 0 && (trafficResetDay < 1 || trafficResetDay > 31)) {
+    if (parsedResetAllowance === null) {
+      toast.error(t("admin.nodeTable.trafficCalibration.invalidValue"));
+      return;
+    }
+    const nextTrafficLimit = parsedTrafficLimit;
+    const nextResetAllowance = parsedResetAllowance;
+    if (nextResetAllowance > 0 && (trafficResetDay < 1 || trafficResetDay > 31)) {
       toast.error(
         t(
           "admin.nodeEdit.trafficResetDayRequired",
@@ -3691,8 +3821,8 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
         public_remark: publicRemarkRef.current?.value ?? "",
         hidden,
       };
-      if (traffic_limit !== (node.traffic_limit || 0)) {
-        payload.traffic_limit = traffic_limit;
+      if (nextTrafficLimit !== (node.traffic_limit || 0)) {
+        payload.traffic_limit = nextTrafficLimit;
       }
       if (traffic_limit_type !== (node.traffic_limit_type || "sum")) {
         payload.traffic_limit_type = traffic_limit_type;
@@ -3706,8 +3836,8 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
       if (regionOverride !== currentRegionOverride) {
         payload.region_override = regionOverride;
       }
-      if (trafficResetAllowance !== (node.traffic_reset_allowance ?? 0)) {
-        payload.traffic_reset_allowance = trafficResetAllowance;
+      if (nextResetAllowance !== (node.traffic_reset_allowance ?? 0)) {
+        payload.traffic_reset_allowance = nextResetAllowance;
       }
       const response = await fetch(`/api/admin/client/${node.uuid}/edit`, {
         method: "POST",
@@ -3720,15 +3850,19 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
         const message = await response.text();
         throw new Error(message || `HTTP ${response.status}`);
       }
+      setTrafficLimit(nextTrafficLimit);
+      setTrafficLimitInput(formatTrafficLimitBytes(nextTrafficLimit));
+      setTrafficResetAllowance(nextResetAllowance);
+      setTrafficResetAllowanceInput(formatTrafficLimitBytes(nextResetAllowance));
       pendingSavedEditRef.current = {
         hidden,
-        traffic_limit,
+        traffic_limit: nextTrafficLimit,
         traffic_limit_type,
         trafficResetDay,
         trafficResetTime: normalizeTrafficResetTime(trafficResetTime),
         trafficResetTimezone: normalizeTrafficResetTimezone(trafficResetTimezone),
         regionOverride,
-        trafficResetAllowance,
+        trafficResetAllowance: nextResetAllowance,
       };
       refresh();
       setOpen(false);
@@ -3919,7 +4053,7 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
               <p className="text-sm leading-6 text-muted-foreground">
                 {t(
                   "admin.nodeEdit.trafficResetDay_description",
-                  "0 表示关闭；1-31 为每月重置日。流量重置时间按厂商账单填写，轻量.Lite 会换算到北京时间才重置。存量数据为北京时间 0:00。保存后同步到 Agent。",
+                  "0 表示关闭；1-31 为每月重置日。流量重置时间按厂商账单填写，Lite 会换算到北京时间才重置。存量数据为北京时间 0:00。保存后同步到 Agent。",
                 )}
               </p>
             </div>
@@ -3961,22 +4095,22 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
               value={trafficLimitInput}
               showSaveButton={false}
               onChange={(e) => {
-                const raw = e.currentTarget.value;
+                const raw = autocompleteByteUnitInput(e.currentTarget.value, trafficLimitInput);
                 if (isNegativeByteInput(raw)) return;
                 setTrafficLimitInput(raw);
-                const parsed = parseBytesStrict(raw);
-                if (parsed !== null && parsed >= 0) {
+                const parsed = parseTrafficLimitBytes(raw);
+                if (parsed !== null) {
                   setTrafficLimit(parsed);
                 }
               }}
               onBlur={() => {
-                const parsed = parseBytesStrict(trafficLimitInput);
-                if (parsed === null || parsed < 0) {
-                  setTrafficLimitInput(formatBytes(Math.max(0, traffic_limit)));
+                const parsed = parseTrafficLimitBytes(trafficLimitInput);
+                if (parsed === null) {
+                  setTrafficLimitInput(formatTrafficLimitBytes(Math.max(0, traffic_limit)));
                   return;
                 }
                 setTrafficLimit(parsed);
-                setTrafficLimitInput(formatBytes(parsed));
+                setTrafficLimitInput(formatTrafficLimitBytes(parsed));
               }}
             ></SettingCardShortTextInput>
             <div className="mt-5 border-t border-gray-200 pt-4 dark:border-gray-700">
@@ -3991,23 +4125,23 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
                 value={trafficResetAllowanceInput}
                 showSaveButton={false}
                 onChange={(event) => {
-                  const raw = event.currentTarget.value;
+                  const raw = autocompleteByteUnitInput(event.currentTarget.value, trafficResetAllowanceInput);
                   if (isNegativeByteInput(raw)) return;
                   setTrafficResetAllowanceInput(raw);
-                  const bytes = parseBytesStrict(raw);
-                  if (bytes !== null && bytes >= 0) setTrafficResetAllowance(bytes);
+                  const bytes = parseTrafficLimitBytes(raw);
+                  if (bytes !== null) setTrafficResetAllowance(bytes);
                 }}
                 onBlur={() => {
                   if (isNegativeByteInput(trafficResetAllowanceInput)) {
                     const restored = Math.max(0, trafficResetAllowance);
                     setTrafficResetAllowance(restored);
-                    setTrafficResetAllowanceInput(formatBytes(restored));
+                    setTrafficResetAllowanceInput(formatTrafficLimitBytes(restored));
                     return;
                   }
-                  const bytes = parseBytesStrict(trafficResetAllowanceInput);
-                  const next = bytes === null || bytes < 0 ? Math.max(0, trafficResetAllowance) : bytes;
+                  const bytes = parseTrafficLimitBytes(trafficResetAllowanceInput);
+                  const next = bytes === null ? Math.max(0, trafficResetAllowance) : bytes;
                   setTrafficResetAllowance(next);
-                  setTrafficResetAllowanceInput(formatBytes(next));
+                  setTrafficResetAllowanceInput(formatTrafficLimitBytes(next));
                 }}
               />
             </div>
@@ -4015,9 +4149,9 @@ function EditButton({ node, initiallyOpen = false, onClose }: { node: NodeDetail
               <div>
                 {t("admin.nodeEdit.trafficEffectiveFormula", {
                   defaultValue: "原限额 {{base}} + 重置流量 {{reset}} = 本周期总限额 {{total}}",
-                  base: formatBytes(traffic_limit),
-                  reset: formatBytes(trafficResetAllowance),
-                  total: formatBytes(traffic_limit + trafficResetAllowance),
+                  base: formatTrafficLimitBytes(traffic_limit),
+                  reset: formatTrafficLimitBytes(trafficResetAllowance),
+                  total: formatTrafficLimitBytes(traffic_limit + trafficResetAllowance),
                 })}
               </div>
               <div>
