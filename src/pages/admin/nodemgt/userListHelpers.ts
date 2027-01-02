@@ -146,3 +146,25 @@ export function formatNodemgtTrafficBytes(bytes: number): string {
   const tb = n / TIB;
   return `${tb >= 10 ? tb.toFixed(1) : tb.toFixed(2)} TB`;
 }
+
+export function formatQuotaUsageTitle(
+  label: string,
+  usedUpBytes: unknown,
+  usedDownBytes: unknown,
+  usedLegacyBytes?: unknown,
+): string {
+  const up = Number(usedUpBytes);
+  const down = Number(usedDownBytes);
+  const legacy = Number(usedLegacyBytes);
+  const hasUp = Number.isFinite(up) && up > 0;
+  const hasDown = Number.isFinite(down) && down > 0;
+  if (!hasUp && !hasDown) return label;
+  const parts = [
+    `↑ ${formatNodemgtTrafficBytes(hasUp ? up : 0)}`,
+    `↓ ${formatNodemgtTrafficBytes(hasDown ? down : 0)}`,
+  ];
+  if (Number.isFinite(legacy) && legacy > 0) {
+    parts.push(`+ ${formatNodemgtTrafficBytes(legacy)}`);
+  }
+  return `${label}\n${parts.join(" · ")}`;
+}

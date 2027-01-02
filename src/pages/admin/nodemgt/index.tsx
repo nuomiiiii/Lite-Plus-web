@@ -125,6 +125,7 @@ import {
   applyReorderedUserIDs,
   effectiveTrafficMode,
   formatNodemgtTrafficBytes,
+  formatQuotaUsageTitle,
   formatTrafficMultiplier,
   normalizePlanTrafficMode,
   normalizeTrafficMultiplierValue,
@@ -4090,7 +4091,13 @@ export default function PlusAdminPage() {
     if (!window.confirm(t("nodemgt.reset_traffic_confirm", { name }))) return;
     try {
       await call("admin:nodemgt.user.resetTraffic", { id: row.id });
-      commitRows("users", (rows) => rows.map((item) => (str(item?.id) === str(row.id) ? { ...item, used_bytes: 0 } : item)));
+      commitRows("users", (rows) =>
+        rows.map((item) =>
+          str(item?.id) === str(row.id)
+            ? { ...item, used_bytes: 0, used_up_bytes: 0, used_down_bytes: 0, used_legacy_bytes: 0 }
+            : item,
+        ),
+      );
       toast.success(t("nodemgt.reset_traffic_done", { name }));
       void load({ force: true, reload: true }).catch(() => undefined);
     } catch (err) {
@@ -5020,7 +5027,7 @@ export default function PlusAdminPage() {
                 ),
               }}
               columns={[
-                { key: "username", label: t("nodemgt.col_username"), width: "8%", minWidth: 84 },
+                { key: "username", label: t("nodemgt.col_username"), width: "7%", minWidth: 80 },
                 { key: "inbounds", label: t("nodemgt.col_inbounds"), width: "7%", minWidth: 78, render: (row) => <InboundOverflow names={row.inbound_names || []} /> },
                 { key: "plan", label: t("nodemgt.col_plan"), width: "5%", minWidth: 48, render: (row) => row.plan_name || "—" },
                 {
@@ -5062,7 +5069,34 @@ export default function PlusAdminPage() {
                   const cmd = userDeliveryCmd(row, inbounds, delivery);
                   return <DeliveryChip status={inboundDeliveryOf(row, cmd)} error={inboundTouched(row, cmd) ? cmd?.last_error : undefined} />;
                 } },
-                { key: "quota", label: t("nodemgt.col_quota_bytes"), width: "6%", minWidth: 70, render: (row) => formatQuotaLabel(row.used_bytes || 0, row.quota_bytes || 0, "—") },
+                {
+                  key: "quota",
+                  label: t("nodemgt.col_quota_bytes"),
+                  width: "12%",
+                  minWidth: 168,
+                  render: (row) => {
+                    const label = formatQuotaLabel(row.used_bytes || 0, row.quota_bytes || 0, "—");
+                    const title = formatQuotaUsageTitle(
+                      label,
+                      row.used_up_bytes,
+                      row.used_down_bytes,
+                      row.used_legacy_bytes,
+                    );
+                    return (
+                      <Box
+                        title={title}
+                        sx={{
+                          minWidth: 0,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {label}
+                      </Box>
+                    );
+                  },
+                },
                 {
                   key: "traffic_mode",
                   label: t("nodemgt.col_traffic_mode"),
@@ -5075,21 +5109,21 @@ export default function PlusAdminPage() {
                     />
                   ),
                 },
-                { key: "traffic_multiplier", label: t("nodemgt.col_traffic_multiplier"), width: "6%", minWidth: 74, render: (row) => <TrafficMultiplierCell value={row.traffic_multiplier} /> },
+                { key: "traffic_multiplier", label: t("nodemgt.col_traffic_multiplier"), width: "5%", minWidth: 64, render: (row) => <TrafficMultiplierCell value={row.traffic_multiplier} /> },
                 { key: "rate", label: t("nodemgt.col_rate_limit_bps"), width: "5%", minWidth: 58, render: (row) => formatMbpsLabel(row.rate_limit_bps || 0, t("nodemgt.unlimited")) },
-                { key: "ends", label: t("nodemgt.col_expires"), width: "8%", minWidth: 108, render: (row) => formatWhen(row.expires_at || row.assignment_ends_at) },
+                { key: "ends", label: t("nodemgt.col_expires"), width: "7%", minWidth: 108, render: (row) => formatWhen(row.expires_at || row.assignment_ends_at) },
                 { key: "remaining_days", label: t("nodemgt.col_remaining_days"), width: "6%", minWidth: 74, render: (row) => <RemainingDaysCell expiresAt={row.expires_at || row.assignment_ends_at} /> },
                 {
                   key: "reset",
-                  width: "6%",
-                  minWidth: 74,
+                  width: "5%",
+                  minWidth: 66,
                   label: t("nodemgt.col_traffic_reset_day"),
                   render: (row) => (Number(row.traffic_reset_day) > 0 ? t("nodemgt.reset_day_value", { day: row.traffic_reset_day }) : t("nodemgt.reset_day_off")),
                 },
                 {
                   key: "actions",
-                  width: "16%",
-                  minWidth: 190,
+                  width: "14%",
+                  minWidth: 186,
                   label: t("nodemgt.col_actions"),
                   render: (row) => (
                     <RowActions>

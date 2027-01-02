@@ -5,6 +5,7 @@ import {
   applyReorderedUserIDs,
   effectiveTrafficMode,
   formatNodemgtTrafficBytes,
+  formatQuotaUsageTitle,
   formatTrafficMultiplier,
   normalizePlanTrafficMode,
   normalizeUserTrafficMode,
@@ -117,4 +118,17 @@ test("traffic mode helpers prioritize user override over plan setting and defaul
   assert.equal(effectiveTrafficMode("both", "down"), "both");
   assert.equal(effectiveTrafficMode("up", "down"), "up");
   assert.equal(effectiveTrafficMode("down", "both"), "down");
+});
+
+test("formatQuotaUsageTitle includes directional breakdown only when split counters exist", () => {
+  assert.equal(formatQuotaUsageTitle("71.9 GB / 1000.0 GB", 0, 0, 0), "71.9 GB / 1000.0 GB");
+  assert.equal(formatQuotaUsageTitle("71.9 GB / 1000.0 GB", undefined, null), "71.9 GB / 1000.0 GB");
+  assert.equal(
+    formatQuotaUsageTitle("71.9 GB / 1000.0 GB", 10 * 1024 ** 3, 60 * 1024 ** 3, 0),
+    "71.9 GB / 1000.0 GB\n↑ 10.0 GB · ↓ 60.0 GB",
+  );
+  assert.equal(
+    formatQuotaUsageTitle("80.0 GB / 1000.0 GB", 10 * 1024 ** 3, 20 * 1024 ** 3, 50 * 1024 ** 3),
+    "80.0 GB / 1000.0 GB\n↑ 10.0 GB · ↓ 20.0 GB · + 50.0 GB",
+  );
 });
