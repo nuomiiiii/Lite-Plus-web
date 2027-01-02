@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { displayExpiryInput, inboundFirewallUnavailable, inboundNeedsFirewallGrant, inboundShareHost, inboundSharePort, moveAdjacentIDs, nodemgtErrorMessage, nodemgtRpcErrorKey, nodemgtWarningMessage, normalizeExpiryInput, outboundFieldsFromInbound, outboundPasswordFromInbound, outboundTagConflict, outboundTagFromInbound, randomInboundPort, randomRealityShortID, ss2022Key, ss2022SharePassword, stripFirewallGrantFields, uuidForInbound } from "../src/pages/admin/nodemgt/inboundToOutbound.ts";
+import { displayExpiryInput, inboundFirewallUnavailable, inboundNeedsFirewallGrant, inboundShareHost, inboundSharePort, moveAdjacentIDs, nodemgtErrorMessage, nodemgtRpcErrorKey, nodemgtWarningMessage, normalizeExpiryInput, outboundFieldsFromInbound, outboundPasswordFromInbound, outboundTagConflict, outboundTagFromInbound, randomInboundPort, randomObfsPassword, randomRealityShortID, ss2022Key, ss2022SharePassword, stripFirewallGrantFields, uuidForInbound } from "../src/pages/admin/nodemgt/inboundToOutbound.ts";
 
 test("uses node IP, listen address, or custom share host", () => {
   assert.equal(inboundShareHost({ share_strategy: "node" }, { ipv4: "203.0.113.9" }), "203.0.113.9");
@@ -422,4 +422,37 @@ test("inbound firewall availability follows site remote and agent capability", (
   assert.equal(inboundFirewallUnavailable({ uuid: "n1", remote_protocol: 2, remote_control_enabled: true, firewall: false }, true), "agent_old");
   assert.equal(inboundFirewallUnavailable({ uuid: "n1", remote_protocol: 2, remote_control_enabled: true, firewall: true, firewall_version: 1 }, true), "");
   assert.deepEqual(stripFirewallGrantFields({ id: "in-1", next_grant: "x", expires_at: "t" }), { id: "in-1" });
+});
+
+test("copies hysteria2 salamander obfuscation fields and maps obfs RPC errors", () => {
+  const hy2 = outboundFieldsFromInbound({
+    protocol: "hysteria2",
+    core: "sing-box",
+    port: 8443,
+    transport: "quic",
+    security: "tls",
+    sni: "hy2.example.com",
+    obfs_type: "salamander",
+    obfs_password: "  obfs-secret-1  ",
+    share_strategy: "other",
+    public_host: "hy2.example.com",
+  });
+  assert.equal(hy2.obfs_type, "salamander");
+  assert.equal(hy2.obfs_password, "obfs-secret-1");
+
+  const nonHy2 = outboundFieldsFromInbound({
+    protocol: "vless",
+    obfs_type: "salamander",
+    obfs_password: "should-strip",
+    port: 443,
+  });
+  assert.equal(nonHy2.obfs_type, "");
+  assert.equal(nonHy2.obfs_password, "");
+
+  assert.equal(nodemgtRpcErrorKey("RPC Error: invalid_obfs_type"), "nodemgt.invalid_obfs_type");
+  assert.equal(nodemgtRpcErrorKey("RPC Error: obfs_password_required"), "nodemgt.obfs_password_required");
+  assert.equal(nodemgtRpcErrorKey("RPC Error: invalid_obfs_password"), "nodemgt.invalid_obfs_password");
+
+  const generated = randomObfsPassword();
+  assert.match(generated, /^[A-Za-z0-9]{16}$/);
 });

@@ -119,16 +119,21 @@ import {
 import { confirmAdminPasskey } from "@/utils/webauthn";
 import { toast } from "sonner";
 import { AppDialogContent, Dialog, Flex } from "@/components/admin/ui";
-import { displayExpiryInput, inboundFirewallUnavailable, inboundNeedsFirewallGrant, moveAdjacentIDs, nodemgtErrorMessage, normalizeExpiryInput, outboundFieldsFromInbound, outboundPasswordFromInbound, outboundTagConflict, outboundTagFromInbound, randomInboundPort, randomRealityShortID, shareSNI, stripFirewallGrantFields, uuidForInbound } from "./inboundToOutbound";
+import { displayExpiryInput, inboundFirewallUnavailable, inboundNeedsFirewallGrant, moveAdjacentIDs, nodemgtErrorMessage, normalizeExpiryInput, outboundFieldsFromInbound, outboundPasswordFromInbound, outboundTagConflict, outboundTagFromInbound, randomInboundPort, randomObfsPassword, randomRealityShortID, shareSNI, stripFirewallGrantFields, uuidForInbound } from "./inboundToOutbound";
 import { configDeliveryCommand, deliveryPending, deliveryStatusOf, reverseDeliveryCommand, toastRouteAfterSync } from "./routeDeliveryToast";
 import {
   applyReorderedUserIDs,
+  effectiveTrafficMode,
+  formatNodemgtTrafficBytes,
   formatTrafficMultiplier,
+  normalizePlanTrafficMode,
   normalizeTrafficMultiplierValue,
+  normalizeUserTrafficMode,
   parseTrafficMultiplierInput,
   remainingDaysInfo,
   sortSubscriptionsByUsers,
   sortUsersByOrder,
+  type NodemgtTrafficMode,
 } from "./userListHelpers";
 import { parseShareLink } from "./shareLink";
 import {
@@ -492,7 +497,7 @@ function formatGiBLabel(bytes: number) {
 }
 
 function formatQuotaLabel(used: number, quota: number, none: string) {
-  return `${formatGiBLabel(used || 0)} / ${quota > 0 ? formatGiBLabel(quota) : none}`;
+  return `${formatNodemgtTrafficBytes(used || 0)} / ${quota > 0 ? formatNodemgtTrafficBytes(quota) : none}`;
 }
 
 function formatMbpsLabel(bps: number, none: string) {
@@ -584,6 +589,10 @@ function accountsFormValue(raw: unknown, protocol?: string) {
   return JSON.stringify(rows);
 }
 
+function normalizeHy2ObfsType(raw: unknown) {
+  return str(raw).trim().toLowerCase() === "salamander" ? "salamander" : "";
+}
+
 function inboundForm(row?: any): FormMap {
   const existing = Boolean(row?.id);
   const protocol = str(row?.protocol, "vless");
@@ -629,6 +638,8 @@ function inboundForm(row?: any): FormMap {
     tcp_header: str(row?.tcp_header, "none"),
     tcp_host: str(row?.tcp_host),
     ss_method: str(row?.ss_method, DEFAULT_SS_METHOD),
+    obfs_type: protocol === "hysteria2" ? normalizeHy2ObfsType(row?.obfs_type) : "",
+    obfs_password: protocol === "hysteria2" ? str(row?.obfs_password) : "",
     udp_fragment: row?.udp_fragment === true || row?.udp_fragment === "true" ? "true" : "false",
     accounts: accountsFormValue(row?.accounts, protocol),
     allow_transparent: row?.allow_transparent === true || row?.allow_transparent === "true" ? "true" : "false",
@@ -652,6 +663,7 @@ function userForm(row?: any): FormMap {
     rate_mbps: bpsToMbps(Number(row?.rate_limit_bps || 0)),
     device_limit: row?.device_limit == null ? "0" : str(row.device_limit),
     traffic_multiplier: String(mult),
+    traffic_mode: normalizeUserTrafficMode(row?.traffic_mode),
     expires_at: toDateTimeLocal(row?.expires_at || row?.assignment_ends_at),
     traffic_reset_day: str(row?.traffic_reset_day, "0"),
     status: str(row?.status, "active"),
@@ -721,6 +733,7 @@ function planForm(row?: any): FormMap {
     id: str(row?.id),
     name: str(row?.name),
     traffic_gib: bytesToGiB(Number(row?.traffic_bytes || 0)),
+    traffic_mode: normalizePlanTrafficMode(row?.traffic_mode),
     duration_days: str(row?.duration_days, "30"),
     rate_mbps: bpsToMbps(Number(row?.rate_limit_bps || 0)),
     device_limit: row?.device_limit == null ? "0" : str(row.device_limit),
@@ -883,6 +896,8 @@ function outboundForm(row?: any): FormMap {
     ws_host: str(row?.ws_host),
     grpc_service: str(row?.grpc_service, "gun"),
     ss_method: str(row?.ss_method, DEFAULT_SS_METHOD),
+    obfs_type: protocol === "hysteria2" ? normalizeHy2ObfsType(row?.obfs_type) : "",
+    obfs_password: protocol === "hysteria2" ? str(row?.obfs_password) : "",
     via_outbound: str(row?.via_outbound),
     reality_public_key: str(row?.reality_public_key),
     reality_short_id: str(row?.reality_short_id),
@@ -1182,6 +1197,11 @@ function inboundUpsertBody(form: FormMap) {
     tcp_header: form.tcp_header,
     tcp_host: form.tcp_host,
     ss_method: form.ss_method,
+    obfs_type: form.protocol === "hysteria2" ? normalizeHy2ObfsType(form.obfs_type) : "",
+    obfs_password:
+      form.protocol === "hysteria2" && normalizeHy2ObfsType(form.obfs_type) === "salamander"
+        ? form.obfs_password.trim()
+        : "",
     udp_fragment: inboundShowsUDPFragment(form.protocol, form.transport, form.core) ? form.udp_fragment === "true" : undefined,
     accounts: parseProxyAccounts(form.accounts),
     allow_transparent: form.allow_transparent === "true",
@@ -1216,6 +1236,11 @@ function outboundUpsertBody(form: FormMap) {
     ws_host: form.ws_host,
     grpc_service: form.grpc_service,
     ss_method: form.protocol === "shadowsocks" ? form.ss_method : undefined,
+    obfs_type: form.protocol === "hysteria2" ? normalizeHy2ObfsType(form.obfs_type) : "",
+    obfs_password:
+      form.protocol === "hysteria2" && normalizeHy2ObfsType(form.obfs_type) === "salamander"
+        ? form.obfs_password.trim()
+        : "",
     via_outbound: form.via_outbound,
     reality_public_key: form.reality_public_key,
     reality_short_id: form.reality_short_id,
@@ -3418,6 +3443,11 @@ export default function PlusAdminPage() {
       ws_host: parsed.ws_host || "",
       grpc_service: parsed.grpc_service || "gun",
       ss_method: parsed.ss_method || DEFAULT_SS_METHOD,
+      obfs_type: protocol === "hysteria2" ? normalizeHy2ObfsType(parsed.obfs_type) : "",
+      obfs_password:
+        protocol === "hysteria2" && normalizeHy2ObfsType(parsed.obfs_type) === "salamander"
+          ? parsed.obfs_password || ""
+          : "",
       reality_public_key: parsed.reality_public_key || "",
       reality_short_id: parsed.reality_short_id || "",
       spider_x: parsed.spider_x || "/",
@@ -3720,6 +3750,10 @@ export default function PlusAdminPage() {
           setError(t("nodemgt.share_other_required"));
           return;
         }
+        if (form.protocol === "hysteria2" && normalizeHy2ObfsType(form.obfs_type) === "salamander" && !form.obfs_password.trim()) {
+          setError(t("nodemgt.obfs_password_required"));
+          return;
+        }
         const inboundPort = Number(form.port || 443);
         if (!Number.isInteger(inboundPort) || inboundPort < 1 || inboundPort > 65535) {
           setError(t("nodemgt.invalid_inbound_port"));
@@ -3794,6 +3828,7 @@ export default function PlusAdminPage() {
           rate_limit_bps: mbpsToBps(form.rate_mbps),
           device_limit: Number(form.device_limit || 0),
           traffic_multiplier: mult.value,
+          traffic_mode: normalizeUserTrafficMode(form.traffic_mode),
           expires_at: fromDateTimeLocal(form.expires_at),
           traffic_reset_day: resetDay,
           status: form.enabled === "false" ? (form.status === "expired" ? "expired" : "disabled") : "active",
@@ -3804,6 +3839,7 @@ export default function PlusAdminPage() {
           id: form.id || undefined,
           name: form.name,
           traffic_bytes: giBToBytes(form.traffic_gib),
+          traffic_mode: normalizePlanTrafficMode(form.traffic_mode),
           duration_days: Number(form.duration_days || 30),
           rate_limit_bps: mbpsToBps(form.rate_mbps),
           device_limit: Number(form.device_limit || 0),
@@ -3847,6 +3883,10 @@ export default function PlusAdminPage() {
         }
         if (form.source_inbound_id && forwardingSourceInboundIDs.has(form.source_inbound_id)) {
           setError(t("nodemgt.chain_in_use"));
+          return;
+        }
+        if (form.protocol === "hysteria2" && normalizeHy2ObfsType(form.obfs_type) === "salamander" && !form.obfs_password.trim()) {
+          setError(t("nodemgt.obfs_password_required"));
           return;
         }
         saved = await call("admin:nodemgt.outbound.upsert", outboundUpsertBody(form));
@@ -4050,6 +4090,7 @@ export default function PlusAdminPage() {
     if (!window.confirm(t("nodemgt.reset_traffic_confirm", { name }))) return;
     try {
       await call("admin:nodemgt.user.resetTraffic", { id: row.id });
+      commitRows("users", (rows) => rows.map((item) => (str(item?.id) === str(row.id) ? { ...item, used_bytes: 0 } : item)));
       toast.success(t("nodemgt.reset_traffic_done", { name }));
       void load({ force: true, reload: true }).catch(() => undefined);
     } catch (err) {
@@ -4697,7 +4738,7 @@ export default function PlusAdminPage() {
                 { key: "sort", label: t("nodemgt.col_sub_sort"), width: "8%", render: (row) => (row.sort_index == null || row.sort_index === "" ? "—" : String(row.sort_index)) },
                 { key: "node", label: t("nodemgt.col_node"), width: "12%", render: (row) => <CellEllipsis value={nodeName(row.node_uuid)} /> },
                 { key: "core", label: t("nodemgt.col_core"), width: "8%", render: (row) => displayCore(row.core) },
-                { key: "protocol", label: t("nodemgt.col_protocol"), width: "12%", render: (row) => `${t(`nodemgt.proto_${row.protocol}`, { defaultValue: row.protocol })}${row.security && row.security !== "none" ? ` / ${t(`nodemgt.security_${row.security}`, { defaultValue: row.security })}` : ""}` },
+                { key: "protocol", label: t("nodemgt.col_protocol"), width: "12%", render: (row) => <CellEllipsis value={`${t(`nodemgt.proto_${row.protocol}`, { defaultValue: row.protocol })}${row.security && row.security !== "none" ? ` / ${t(`nodemgt.security_${row.security}`, { defaultValue: row.security })}` : ""}${row.protocol === "hysteria2" && normalizeHy2ObfsType(row.obfs_type) === "salamander" ? ` · ${t("nodemgt.obfs_type_salamander")}` : ""}`} /> },
                 { key: "listen", label: t("nodemgt.col_listen"), width: "10%", render: (row) => <CellEllipsis value={`${row.listen}:${row.port}`} /> },
                 { key: "delivery", label: t("nodemgt.col_delivery"), render: (row) => <DeliveryChip status={inboundDeliveryOf(row, nodeDelivery(row.node_uuid))} error={inboundTouched(row, nodeDelivery(row.node_uuid)) ? nodeDelivery(row.node_uuid)?.last_error : undefined} /> },
                 { key: "enabled", label: t("nodemgt.col_enabled"), render: (row) => <EnableSwitch checked={row.enabled !== false} onChange={(next) => void toggleRowEnabled("inbound", row, next)} /> },
@@ -4980,7 +5021,7 @@ export default function PlusAdminPage() {
               }}
               columns={[
                 { key: "username", label: t("nodemgt.col_username"), width: "8%", minWidth: 84 },
-                { key: "inbounds", label: t("nodemgt.col_inbounds"), width: "8%", minWidth: 78, render: (row) => <InboundOverflow names={row.inbound_names || []} /> },
+                { key: "inbounds", label: t("nodemgt.col_inbounds"), width: "7%", minWidth: 78, render: (row) => <InboundOverflow names={row.inbound_names || []} /> },
                 { key: "plan", label: t("nodemgt.col_plan"), width: "5%", minWidth: 48, render: (row) => row.plan_name || "—" },
                 {
                   key: "presence",
@@ -5022,9 +5063,21 @@ export default function PlusAdminPage() {
                   return <DeliveryChip status={inboundDeliveryOf(row, cmd)} error={inboundTouched(row, cmd) ? cmd?.last_error : undefined} />;
                 } },
                 { key: "quota", label: t("nodemgt.col_quota_bytes"), width: "6%", minWidth: 70, render: (row) => formatQuotaLabel(row.used_bytes || 0, row.quota_bytes || 0, "—") },
+                {
+                  key: "traffic_mode",
+                  label: t("nodemgt.col_traffic_mode"),
+                  width: "5%",
+                  minWidth: 66,
+                  render: (row) => (
+                    <TrafficModeCell
+                      mode={row.effective_traffic_mode || effectiveTrafficMode(row.traffic_mode)}
+                      inherited={!normalizeUserTrafficMode(row.traffic_mode)}
+                    />
+                  ),
+                },
                 { key: "traffic_multiplier", label: t("nodemgt.col_traffic_multiplier"), width: "6%", minWidth: 74, render: (row) => <TrafficMultiplierCell value={row.traffic_multiplier} /> },
                 { key: "rate", label: t("nodemgt.col_rate_limit_bps"), width: "5%", minWidth: 58, render: (row) => formatMbpsLabel(row.rate_limit_bps || 0, t("nodemgt.unlimited")) },
-                { key: "ends", label: t("nodemgt.col_expires"), width: "10%", minWidth: 108, render: (row) => formatWhen(row.expires_at || row.assignment_ends_at) },
+                { key: "ends", label: t("nodemgt.col_expires"), width: "8%", minWidth: 108, render: (row) => formatWhen(row.expires_at || row.assignment_ends_at) },
                 { key: "remaining_days", label: t("nodemgt.col_remaining_days"), width: "6%", minWidth: 74, render: (row) => <RemainingDaysCell expiresAt={row.expires_at || row.assignment_ends_at} /> },
                 {
                   key: "reset",
@@ -5035,7 +5088,7 @@ export default function PlusAdminPage() {
                 },
                 {
                   key: "actions",
-                  width: "18%",
+                  width: "16%",
                   minWidth: 190,
                   label: t("nodemgt.col_actions"),
                   render: (row) => (
@@ -5076,14 +5129,15 @@ export default function PlusAdminPage() {
               loading={loading}
               rows={listPager.pageItems}
               columns={[
-                { key: "name", label: t("nodemgt.col_name"), width: "24%", render: (row) => <CellEllipsis value={str(row.name)} /> },
-                { key: "traffic", label: t("nodemgt.col_traffic_bytes"), width: "16%", render: (row) => formatGiBLabel(row.traffic_bytes || 0) },
-                { key: "days", label: t("nodemgt.col_duration_days"), width: "14%", render: (row) => `${row.duration_days || 0}` },
-                { key: "rate", label: t("nodemgt.col_rate_limit_bps"), width: "16%", render: (row) => formatMbpsLabel(row.rate_limit_bps || 0, t("nodemgt.unlimited")) },
+                { key: "name", label: t("nodemgt.col_name"), width: "22%", render: (row) => <CellEllipsis value={str(row.name)} /> },
+                { key: "traffic", label: t("nodemgt.col_traffic_bytes"), width: "14%", render: (row) => formatGiBLabel(row.traffic_bytes || 0) },
+                { key: "traffic_mode", label: t("nodemgt.col_traffic_mode"), width: "12%", render: (row) => <TrafficModeCell mode={normalizePlanTrafficMode(row.traffic_mode)} /> },
+                { key: "days", label: t("nodemgt.col_duration_days"), width: "12%", render: (row) => `${row.duration_days || 0}` },
+                { key: "rate", label: t("nodemgt.col_rate_limit_bps"), width: "14%", render: (row) => formatMbpsLabel(row.rate_limit_bps || 0, t("nodemgt.unlimited")) },
                 {
                   key: "online_users",
                   label: t("nodemgt.col_online_users"),
-                  width: "16%",
+                  width: "12%",
                   render: (row) => String(onlineCountByPlanId.get(row.id) || 0),
                 },
                 {
@@ -5372,6 +5426,8 @@ export default function PlusAdminPage() {
                         reality_dest: security === "reality" ? sheet.form.reality_dest || DEFAULT_REALITY_DEST : "",
                         tcp_header: value === "shadowsocks" || value === "http" ? "none" : sheet.form.tcp_header,
                         ss_method: value === "shadowsocks" ? sheet.form.ss_method || DEFAULT_SS_METHOD : sheet.form.ss_method,
+                        obfs_type: value === "hysteria2" ? sheet.form.obfs_type : "",
+                        obfs_password: value === "hysteria2" ? sheet.form.obfs_password : "",
                         accounts: value === "http" ? accountsFormValue(sheet.form.accounts, "http") : sheet.form.accounts,
                         allow_transparent: value === "http" ? sheet.form.allow_transparent : "false",
                         udp_fragment: inboundShowsUDPFragment(value, transport, core) ? "false" : sheet.form.udp_fragment,
@@ -5510,6 +5566,45 @@ export default function PlusAdminPage() {
                 checked={sheet.form.udp_fragment !== "false"}
                 onChange={(next) => setForm({ udp_fragment: next ? "true" : "false" })}
               />
+            ) : null}
+            {sheet.form.protocol === "hysteria2" ? (
+              <>
+                <SelectField
+                  label={t("nodemgt.obfs_type")}
+                  value={normalizeHy2ObfsType(sheet.form.obfs_type)}
+                  onChange={(value) =>
+                    setForm({
+                      obfs_type: value,
+                      obfs_password: value === "salamander" ? sheet.form.obfs_password || randomObfsPassword() : "",
+                    })
+                  }
+                  options={[
+                    { value: "", label: t("nodemgt.obfs_type_none") },
+                    { value: "salamander", label: t("nodemgt.obfs_type_salamander") },
+                  ]}
+                  helper={t("nodemgt.obfs_type_help")}
+                />
+                {normalizeHy2ObfsType(sheet.form.obfs_type) === "salamander" ? (
+                  <Field
+                    label={t("nodemgt.obfs_password")}
+                    value={sheet.form.obfs_password}
+                    onChange={(value) => setForm({ obfs_password: value })}
+                    helper={t("nodemgt.obfs_password_help")}
+                    endAdornment={
+                      <InputAdornment position="end">
+                        <IconButton
+                          size="small"
+                          aria-label={t("nodemgt.random_obfs_password")}
+                          title={t("nodemgt.random_obfs_password")}
+                          onClick={() => setForm({ obfs_password: randomObfsPassword() })}
+                        >
+                          <Shuffle size={16} />
+                        </IconButton>
+                      </InputAdornment>
+                    }
+                  />
+                ) : null}
+              </>
             ) : null}
             {sheet.form.transport === "tcp" && sheet.form.protocol !== "anytls" && sheet.form.protocol !== "http" && sheet.form.protocol !== "shadowsocks" ? (
               <TwoCol>
@@ -5758,13 +5853,35 @@ export default function PlusAdminPage() {
                   <Field label={t("nodemgt.rate_mbps")} value={sheet.form.rate_mbps} onChange={(value) => setForm({ rate_mbps: value })} helper={t("nodemgt.rate_scope")} />
                   <Field label={t("nodemgt.col_device_limit")} value={sheet.form.device_limit} onChange={(value) => setForm({ device_limit: value })} helper={t("nodemgt.ip_limit_help")} />
                 </TwoCol>
-                <Field
-                  label={t("nodemgt.traffic_multiplier")}
-                  value={sheet.form.traffic_multiplier}
-                  onChange={(value) => setForm({ traffic_multiplier: value })}
-                  placeholder="1"
-                  helper={t("nodemgt.traffic_multiplier_user_help")}
-                />
+                <TwoCol>
+                  <Field
+                    label={t("nodemgt.traffic_multiplier")}
+                    value={sheet.form.traffic_multiplier}
+                    onChange={(value) => setForm({ traffic_multiplier: value })}
+                    placeholder="1"
+                    helper={t("nodemgt.traffic_multiplier_user_help")}
+                  />
+                  <SelectField
+                    label={t("nodemgt.traffic_mode")}
+                    value={normalizeUserTrafficMode(sheet.form.traffic_mode)}
+                    onChange={(value) => setForm({ traffic_mode: value })}
+                    options={[
+                      {
+                        value: "",
+                        label: t("nodemgt.traffic_mode_inherit", {
+                          mode: trafficModeShortLabel(
+                            t,
+                            normalizePlanTrafficMode(plans.find((row) => row.id === sheet.form.plan_id)?.traffic_mode),
+                          ),
+                        }),
+                      },
+                      { value: "both", label: t("nodemgt.traffic_mode_both") },
+                      { value: "down", label: t("nodemgt.traffic_mode_down") },
+                      { value: "up", label: t("nodemgt.traffic_mode_up") },
+                    ]}
+                    helper={t("nodemgt.traffic_mode_user_help")}
+                  />
+                </TwoCol>
               </>
             ) : null}
             {sheetTab === "inbounds" ? (
@@ -5828,6 +5945,17 @@ export default function PlusAdminPage() {
               <Field label={t("nodemgt.rate_mbps")} value={sheet.form.rate_mbps} onChange={(value) => setForm({ rate_mbps: value })} helper={t("nodemgt.rate_scope")} />
               <Field label={t("nodemgt.col_device_limit")} value={sheet.form.device_limit} onChange={(value) => setForm({ device_limit: value })} helper={t("nodemgt.ip_limit_help")} />
             </TwoCol>
+            <SelectField
+              label={t("nodemgt.traffic_mode")}
+              value={normalizePlanTrafficMode(sheet.form.traffic_mode)}
+              onChange={(value) => setForm({ traffic_mode: value })}
+              options={[
+                { value: "both", label: t("nodemgt.traffic_mode_both") },
+                { value: "down", label: t("nodemgt.traffic_mode_down") },
+                { value: "up", label: t("nodemgt.traffic_mode_up") },
+              ]}
+              helper={t("nodemgt.traffic_mode_plan_help")}
+            />
           </SheetPane>
         ) : null}
         {sheet?.kind === "cert" ? (
@@ -5993,6 +6121,8 @@ export default function PlusAdminPage() {
                     transport,
                     security,
                     fingerprint: outboundUsesUTLS(value) ? sheet.form.fingerprint || DEFAULT_FINGERPRINT : "",
+                    obfs_type: value === "hysteria2" ? sheet.form.obfs_type : "",
+                    obfs_password: value === "hysteria2" ? sheet.form.obfs_password : "",
                   });
                 }}
                 options={protocolsForCore(sheet.form.core, OUTBOUND_PROTOCOLS, sheet.form.protocol).map((value) => ({ value, label: t(`nodemgt.outbound_${value}`) }))}
@@ -6116,6 +6246,33 @@ export default function PlusAdminPage() {
                 ) : null}
                 {sheet.form.transport === "grpc" ? (
                   <Field label={t("nodemgt.grpc_service")} value={sheet.form.grpc_service} onChange={(value) => setForm({ grpc_service: value })} />
+                ) : null}
+                {sheet.form.protocol === "hysteria2" ? (
+                  <>
+                    <SelectField
+                      label={t("nodemgt.obfs_type")}
+                      value={normalizeHy2ObfsType(sheet.form.obfs_type)}
+                      onChange={(value) =>
+                        setForm({
+                          obfs_type: value,
+                          obfs_password: value === "salamander" ? sheet.form.obfs_password : "",
+                        })
+                      }
+                      options={[
+                        { value: "", label: t("nodemgt.obfs_type_none") },
+                        { value: "salamander", label: t("nodemgt.obfs_type_salamander") },
+                      ]}
+                      helper={t("nodemgt.obfs_type_help")}
+                    />
+                    {normalizeHy2ObfsType(sheet.form.obfs_type) === "salamander" ? (
+                      <Field
+                        label={t("nodemgt.obfs_password")}
+                        value={sheet.form.obfs_password}
+                        onChange={(value) => setForm({ obfs_password: value })}
+                        helper={t("nodemgt.obfs_password_help")}
+                      />
+                    ) : null}
+                  </>
                 ) : null}
                 <SelectField
                   label={t("nodemgt.outbound_via")}
@@ -6637,6 +6794,27 @@ function columnMinWidths(columns: RecordColumn[]): TableColumnWidths {
     out[column.key] = columnMinWidth(column);
   }
   return out;
+}
+
+function trafficModeShortLabel(t: (key: string, opts?: any) => string, mode: NodemgtTrafficMode) {
+  if (mode === "down") return t("nodemgt.traffic_mode_short_down");
+  if (mode === "up") return t("nodemgt.traffic_mode_short_up");
+  return t("nodemgt.traffic_mode_short_both");
+}
+
+function TrafficModeCell({ mode, inherited }: { mode: unknown; inherited?: boolean }) {
+  const { t } = useTranslation();
+  const normalized = normalizePlanTrafficMode(mode);
+  const label = trafficModeShortLabel(t, normalized);
+  const color = normalized === "both" ? "blue" : normalized === "down" ? "green" : "orange";
+  return (
+    <Badge
+      color={color}
+      title={inherited ? t("nodemgt.traffic_mode_inherit", { mode: label }) : undefined}
+    >
+      {label}
+    </Badge>
+  );
 }
 
 function TrafficMultiplierCell({ value }: { value: unknown }) {

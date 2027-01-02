@@ -108,6 +108,11 @@ export function outboundFieldsFromInbound(
   const dest_port = inboundSharePort(inbound);
   const sni = shareSNI(inbound, security) || (security === "tls" ? issuedCertDomain(inbound, cert) : "");
   const ws = transport === "ws" || transport === "httpupgrade";
+  const obfs_type =
+    protocol === "hysteria2" && String(inbound?.obfs_type || "").trim().toLowerCase() === "salamander"
+      ? "salamander"
+      : "";
+  const obfs_password = obfs_type ? String(inbound?.obfs_password || "").trim() : "";
   return {
     protocol,
     core: String(inbound?.core || "xray"),
@@ -123,6 +128,8 @@ export function outboundFieldsFromInbound(
     ws_host: ws ? String(inbound?.ws_host || "") : "",
     grpc_service: transport === "grpc" ? String(inbound?.grpc_service || "gun") : "",
     ss_method: String(inbound?.ss_method || "2022-blake3-aes-128-gcm"),
+    obfs_type,
+    obfs_password,
     reality_public_key: String(inbound?.reality_public_key || ""),
     reality_short_id: String(inbound?.reality_short_id || ""),
     spider_x: String(inbound?.spider_x || "/"),
@@ -300,6 +307,9 @@ const NODEMGT_RPC_ERROR_RULES: Array<[RegExp, string]> = [
   [/invalid subscription port/i, "nodemgt.invalid_sub_port"],
   [/invalid reverse proxy port/i, "nodemgt.invalid_rp_port"],
   [/invalid inbound port/i, "nodemgt.invalid_inbound_port"],
+  [/invalid_obfs_type/i, "nodemgt.invalid_obfs_type"],
+  [/obfs_password_required/i, "nodemgt.obfs_password_required"],
+  [/invalid_obfs_password/i, "nodemgt.invalid_obfs_password"],
   [/certificate is in use/i, "nodemgt.cert_in_use"],
   [/subscription path required/i, "nodemgt.sub_path_required"],
   [/username required/i, "nodemgt.username_required"],
@@ -462,6 +472,17 @@ export function randomRealityShortID() {
     for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
   }
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export function randomObfsPassword(length = 16) {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const bytes = new Uint8Array(length);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join("");
 }
 
 export function randomInboundPort(used: Array<number | string> = []) {

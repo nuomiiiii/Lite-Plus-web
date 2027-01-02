@@ -16,6 +16,8 @@ export type ShareLinkFields = {
   ws_host?: string;
   grpc_service?: string;
   ss_method?: string;
+  obfs_type?: string;
+  obfs_password?: string;
   reality_public_key?: string;
   reality_short_id?: string;
   spider_x?: string;
@@ -113,6 +115,14 @@ function parseURI(raw: string): ShareLinkFields | null {
     fields.password = pass;
   } else if (mapped === "trojan" || mapped === "anytls" || mapped === "hysteria2") {
     fields.password = user || pass;
+    if (mapped === "hysteria2") {
+      const obfs = pick(q, "obfs").trim().toLowerCase();
+      const obfsPassword = pick(q, "obfs-password", "obfs_password").trim();
+      if (obfs === "salamander" && obfsPassword) {
+        fields.obfs_type = "salamander";
+        fields.obfs_password = obfsPassword;
+      }
+    }
   } else {
     fields.username = user;
     fields.password = pass;

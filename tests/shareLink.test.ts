@@ -93,4 +93,17 @@ test("parses hysteria2 and tuic share links", () => {
   assert.equal(tuic?.security, "tls");
   assert.equal(tuic?.sni, "tuic.example.com");
   assert.equal(tuic?.name, "node-tuic");
+
+  const hy2Obfs = parseShareLink(
+    "hysteria2://hy2-secret@hy2.example.com:8443?sni=hy2.example.com&obfs=salamander&obfs-password=sal%2Bpw%3D1#hy2-obfs",
+  );
+  assert.equal(hy2Obfs?.protocol, "hysteria2");
+  assert.equal(hy2Obfs?.obfs_type, "salamander");
+  assert.equal(hy2Obfs?.obfs_password, "sal+pw=1");
+
+  const hy2BadObfs = parseShareLink(
+    "hy2://hy2-secret@hy2.example.com:8443?obfs=unknown&obfs-password=abc#hy2-bad",
+  );
+  assert.equal(hy2BadObfs?.obfs_type, undefined);
+  assert.equal(hy2BadObfs?.obfs_password, undefined);
 });

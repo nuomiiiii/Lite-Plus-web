@@ -100,3 +100,49 @@ export function remainingDaysInfo(expiresAt: unknown, nowMs = Date.now()): Remai
   if (diff < DAY_MS) return { kind: "less_than_one" };
   return { kind: "days", days: Math.floor(diff / DAY_MS) };
 }
+
+export type NodemgtTrafficMode = "both" | "down" | "up";
+export type NodemgtUserTrafficMode = "" | NodemgtTrafficMode;
+
+export function normalizePlanTrafficMode(raw: unknown): NodemgtTrafficMode {
+  const v = String(raw ?? "").trim().toLowerCase();
+  if (v === "down" || v === "up") return v;
+  return "both";
+}
+
+export function normalizeUserTrafficMode(raw: unknown): NodemgtUserTrafficMode {
+  const v = String(raw ?? "").trim().toLowerCase();
+  if (v === "both" || v === "down" || v === "up") return v;
+  return "";
+}
+
+export function effectiveTrafficMode(userMode: unknown, planMode?: unknown): NodemgtTrafficMode {
+  const user = normalizeUserTrafficMode(userMode);
+  if (user) return user;
+  return normalizePlanTrafficMode(planMode);
+}
+
+const KIB = 1024;
+const MIB = KIB * 1024;
+const GIB = MIB * 1024;
+const TIB = GIB * 1024;
+
+export function formatNodemgtTrafficBytes(bytes: number): string {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "0 GB";
+  if (n < KIB) return `${Math.round(n)} B`;
+  if (n < MIB) {
+    const kb = n / KIB;
+    return `${kb >= 100 ? kb.toFixed(1) : kb.toFixed(2)} KB`;
+  }
+  if (n < GIB) {
+    const mb = n / MIB;
+    return `${mb >= 100 ? mb.toFixed(1) : mb.toFixed(2)} MB`;
+  }
+  if (n < TIB) {
+    const gb = n / GIB;
+    return `${gb >= 10 ? gb.toFixed(1) : gb.toFixed(2)} GB`;
+  }
+  const tb = n / TIB;
+  return `${tb >= 10 ? tb.toFixed(1) : tb.toFixed(2)} TB`;
+}

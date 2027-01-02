@@ -3,7 +3,11 @@ import test from "node:test";
 
 import {
   applyReorderedUserIDs,
+  effectiveTrafficMode,
+  formatNodemgtTrafficBytes,
   formatTrafficMultiplier,
+  normalizePlanTrafficMode,
+  normalizeUserTrafficMode,
   parseTrafficMultiplierInput,
   remainingDaysInfo,
   sortSubscriptionsByUsers,
@@ -78,4 +82,39 @@ test("remainingDaysInfo classifies missing, expired, under one day, 1 day, and m
   assert.deepEqual(remainingDaysInfo("2027-01-02T11:59:59Z", now), { kind: "days", days: 1 });
   assert.deepEqual(remainingDaysInfo("2027-01-03T12:00:00Z", now), { kind: "days", days: 3 });
   assert.deepEqual(remainingDaysInfo("2027-01-03T12:00:01Z", now), { kind: "days", days: 3 });
+});
+
+test("formatNodemgtTrafficBytes keeps small traffic readable instead of rounding to 0.00 GB", () => {
+  assert.equal(formatNodemgtTrafficBytes(0), "0 GB");
+  assert.equal(formatNodemgtTrafficBytes(-10), "0 GB");
+  assert.equal(formatNodemgtTrafficBytes(512), "512 B");
+  assert.equal(formatNodemgtTrafficBytes(2048), "2.00 KB");
+  assert.equal(formatNodemgtTrafficBytes(5 * 1024 * 1024), "5.00 MB");
+  assert.equal(formatNodemgtTrafficBytes(500 * 1024 * 1024), "500.0 MB");
+  assert.equal(formatNodemgtTrafficBytes(1.5 * 1024 ** 3), "1.50 GB");
+  assert.equal(formatNodemgtTrafficBytes(50 * 1024 ** 3), "50.0 GB");
+  assert.equal(formatNodemgtTrafficBytes(2.5 * 1024 ** 4), "2.50 TB");
+});
+
+test("traffic mode helpers prioritize user override over plan setting and default to both", () => {
+  assert.equal(normalizePlanTrafficMode(""), "both");
+  assert.equal(normalizePlanTrafficMode("DOWN"), "down");
+  assert.equal(normalizePlanTrafficMode("up"), "up");
+  assert.equal(normalizePlanTrafficMode("unknown"), "both");
+
+  assert.equal(normalizeUserTrafficMode(""), "");
+  assert.equal(normalizeUserTrafficMode(null), "");
+  assert.equal(normalizeUserTrafficMode("both"), "both");
+  assert.equal(normalizeUserTrafficMode("down"), "down");
+  assert.equal(normalizeUserTrafficMode("up"), "up");
+  assert.equal(normalizeUserTrafficMode("unknown"), "");
+
+  // User inherits plan when unset.
+  assert.equal(effectiveTrafficMode("", "down"), "down");
+  assert.equal(effectiveTrafficMode("", "up"), "up");
+  assert.equal(effectiveTrafficMode("", ""), "both");
+  // User explicit setting overrides plan setting (even explicit "both" over plan "down").
+  assert.equal(effectiveTrafficMode("both", "down"), "both");
+  assert.equal(effectiveTrafficMode("up", "down"), "up");
+  assert.equal(effectiveTrafficMode("down", "both"), "down");
 });
