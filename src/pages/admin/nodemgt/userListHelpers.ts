@@ -147,24 +147,37 @@ export function formatNodemgtTrafficBytes(bytes: number): string {
   return `${tb >= 10 ? tb.toFixed(1) : tb.toFixed(2)} TB`;
 }
 
+export type QuotaUsageTitleOptions = {
+  modeLabel?: string;
+  upLabel?: string;
+  downLabel?: string;
+  legacyLabel?: string;
+};
+
 export function formatQuotaUsageTitle(
   label: string,
   usedUpBytes: unknown,
   usedDownBytes: unknown,
   usedLegacyBytes?: unknown,
+  options?: QuotaUsageTitleOptions,
 ): string {
   const up = Number(usedUpBytes);
   const down = Number(usedDownBytes);
   const legacy = Number(usedLegacyBytes);
   const hasUp = Number.isFinite(up) && up > 0;
   const hasDown = Number.isFinite(down) && down > 0;
-  if (!hasUp && !hasDown) return label;
+  const modeLabel = options?.modeLabel?.trim();
+  const header = modeLabel ? `${label} · ${modeLabel}` : label;
+  if (!hasUp && !hasDown) return header;
+  const upPrefix = options?.upLabel?.trim() ? `${options.upLabel.trim()} ↑ ` : "↑ ";
+  const downPrefix = options?.downLabel?.trim() ? `${options.downLabel.trim()} ↓ ` : "↓ ";
   const parts = [
-    `↑ ${formatNodemgtTrafficBytes(hasUp ? up : 0)}`,
-    `↓ ${formatNodemgtTrafficBytes(hasDown ? down : 0)}`,
+    `${upPrefix}${formatNodemgtTrafficBytes(hasUp ? up : 0)}`,
+    `${downPrefix}${formatNodemgtTrafficBytes(hasDown ? down : 0)}`,
   ];
   if (Number.isFinite(legacy) && legacy > 0) {
-    parts.push(`+ ${formatNodemgtTrafficBytes(legacy)}`);
+    const legacyPrefix = options?.legacyLabel?.trim() ? `${options.legacyLabel.trim()} + ` : "+ ";
+    parts.push(`${legacyPrefix}${formatNodemgtTrafficBytes(legacy)}`);
   }
-  return `${label}\n${parts.join(" · ")}`;
+  return `${header}\n${parts.join(" · ")}`;
 }

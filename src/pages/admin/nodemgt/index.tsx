@@ -5075,12 +5075,20 @@ export default function PlusAdminPage() {
                   width: "12%",
                   minWidth: 168,
                   render: (row) => {
+                    const planMode = plans.find((item) => item.id === row.plan_id)?.traffic_mode;
+                    const mode = normalizePlanTrafficMode(row.effective_traffic_mode || effectiveTrafficMode(row.traffic_mode, planMode));
                     const label = formatQuotaLabel(row.used_bytes || 0, row.quota_bytes || 0, "—");
                     const title = formatQuotaUsageTitle(
                       label,
                       row.used_up_bytes,
                       row.used_down_bytes,
                       row.used_legacy_bytes,
+                      {
+                        modeLabel: trafficModeFullLabel(t, mode),
+                        upLabel: t("nodemgt.quota_dir_up"),
+                        downLabel: t("nodemgt.quota_dir_down"),
+                        legacyLabel: t("nodemgt.quota_dir_legacy"),
+                      },
                     );
                     return (
                       <Box
@@ -5102,12 +5110,15 @@ export default function PlusAdminPage() {
                   label: t("nodemgt.col_traffic_mode"),
                   width: "5%",
                   minWidth: 66,
-                  render: (row) => (
-                    <TrafficModeCell
-                      mode={row.effective_traffic_mode || effectiveTrafficMode(row.traffic_mode)}
-                      inherited={!normalizeUserTrafficMode(row.traffic_mode)}
-                    />
-                  ),
+                  render: (row) => {
+                    const planMode = plans.find((item) => item.id === row.plan_id)?.traffic_mode;
+                    return (
+                      <TrafficModeCell
+                        mode={row.effective_traffic_mode || effectiveTrafficMode(row.traffic_mode, planMode)}
+                        inherited={!normalizeUserTrafficMode(row.traffic_mode)}
+                      />
+                    );
+                  },
                 },
                 { key: "traffic_multiplier", label: t("nodemgt.col_traffic_multiplier"), width: "5%", minWidth: 64, render: (row) => <TrafficMultiplierCell value={row.traffic_multiplier} /> },
                 { key: "rate", label: t("nodemgt.col_rate_limit_bps"), width: "5%", minWidth: 58, render: (row) => formatMbpsLabel(row.rate_limit_bps || 0, t("nodemgt.unlimited")) },
@@ -6836,15 +6847,22 @@ function trafficModeShortLabel(t: (key: string, opts?: any) => string, mode: Nod
   return t("nodemgt.traffic_mode_short_both");
 }
 
+function trafficModeFullLabel(t: (key: string, opts?: any) => string, mode: NodemgtTrafficMode) {
+  if (mode === "down") return t("nodemgt.traffic_mode_down");
+  if (mode === "up") return t("nodemgt.traffic_mode_up");
+  return t("nodemgt.traffic_mode_both");
+}
+
 function TrafficModeCell({ mode, inherited }: { mode: unknown; inherited?: boolean }) {
   const { t } = useTranslation();
   const normalized = normalizePlanTrafficMode(mode);
   const label = trafficModeShortLabel(t, normalized);
+  const fullLabel = trafficModeFullLabel(t, normalized);
   const color = normalized === "both" ? "blue" : normalized === "down" ? "green" : "orange";
   return (
     <Badge
       color={color}
-      title={inherited ? t("nodemgt.traffic_mode_inherit", { mode: label }) : undefined}
+      title={inherited ? t("nodemgt.traffic_mode_inherit", { mode: fullLabel }) : fullLabel}
     >
       {label}
     </Badge>

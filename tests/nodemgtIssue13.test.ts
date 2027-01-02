@@ -131,4 +131,30 @@ test("formatQuotaUsageTitle includes directional breakdown only when split count
     formatQuotaUsageTitle("80.0 GB / 1000.0 GB", 10 * 1024 ** 3, 20 * 1024 ** 3, 50 * 1024 ** 3),
     "80.0 GB / 1000.0 GB\n↑ 10.0 GB · ↓ 20.0 GB · + 50.0 GB",
   );
+  assert.equal(
+    formatQuotaUsageTitle("0 GB / 100.0 GB", 0, 0, 0, {
+      modeLabel: "双向（服务器出站 + 入站）",
+      upLabel: "服务器出站",
+      downLabel: "服务器入站",
+    }),
+    "0 GB / 100.0 GB · 双向（服务器出站 + 入站）",
+  );
+  assert.equal(
+    formatQuotaUsageTitle("1.40 GB / 100.0 GB", 714 * 1024 ** 2, 714 * 1024 ** 2, 0, {
+      modeLabel: "双向（服务器出站 + 入站）",
+      upLabel: "服务器出站",
+      downLabel: "服务器入站",
+      legacyLabel: "历史",
+    }),
+    "1.40 GB / 100.0 GB · 双向（服务器出站 + 入站）\n服务器出站 ↑ 714.0 MB · 服务器入站 ↓ 714.0 MB",
+  );
+  assert.equal(
+    formatQuotaUsageTitle("50.7 GB / 100.0 GB", 714 * 1024 ** 2, 714 * 1024 ** 2, 50 * 1024 ** 3, {
+      modeLabel: "单向（仅服务器出站）",
+      upLabel: "服务器出站",
+      downLabel: "服务器入站",
+      legacyLabel: "历史",
+    }),
+    "50.7 GB / 100.0 GB · 单向（仅服务器出站）\n服务器出站 ↑ 714.0 MB · 服务器入站 ↓ 714.0 MB · 历史 + 50.0 GB",
+  );
 });
